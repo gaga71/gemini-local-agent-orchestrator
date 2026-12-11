@@ -171,6 +171,11 @@ stateDiagram-v2
 | `continue_from` | 32 桁の 16 進ジョブ ID | — |
 | `timeout_min` | 1〜60 | 20（引き継がない） |
 | `wait_sec` | 整数 0〜45（直接編集モードのみ。`action_run` にもある） | 0 |
+| `label` | 会話・案件のタグ（直接編集モードのみ。`action_run` にもある）。前後の空白を除いたうえで、Python の `\w[\w .-]{0,39}` に合う 1〜40 文字（Unicode の文字〈日本語可〉・数字・`_`・空白・`-`・`.`）。それ以外の記号や制御文字は `INVALID_PARAMS`。JSON Schema は `minLength` / `maxLength` のみ（ECMAScript の `\w` は日本語を拒むため pattern は付けない） | `continue_from`（または `after`）指定時は親の label。それ以外はなし（`null`） |
+
+**`label`** は `job.json` に保存し、`job_submit` / `action_run` の応答、`job_get`、`job_list`、`busy` エラーの
+`active_jobs` に含めます（未設定時は `null`）。検索用のタグにすぎず、認可や分離の境界ではありません（どの label の
+ジョブも同じように見え、操作できます）。
 
 **`wait_sec`** は、ジョブを登録した後、マネージャーのロックの外で、同じ呼び出しの中でそのジョブを待ちます（`job_wait`
 と同じ仕組みで、4 件の待機枠も共有）。応答は結果によって次のとおりです。
@@ -187,13 +192,18 @@ stateDiagram-v2
 
 その他のジョブ用ツール：
 
-- `job_wait(job_ids[1..5], timeout_sec 0..45、既定 30)` は、指定したジョブがすべて終端状態になるか時間切れになった
-  時点で、`done`、`waited_sec`、各ジョブの要約を返します。同時に待機できるのは 4 件までです（`wait_sec` と共有）。
-- `job_get(job_id, detail="summary"|"full")`。**要約（既定）:** state、engine、mode、model、effort、継続情報、
+- `job_wait(job_ids[1..5] | label, timeout_sec 0..45、既定 30)` は、指定したジョブがすべて終端状態になるか時間切れに
+  なった時点で、`done`、`waited_sec`、各ジョブの要約を返します。同時に待機できるのは 4 件までです（`wait_sec` と共有）。
+  `job_ids` と `label` はどちらか一方だけが必須です（両方・どちらもなしは `INVALID_PARAMS`）。`label` を指定すると、
+  呼び出した時点で pending / running（予約中を含む）の、その label（大文字小文字を区別しない `casefold()` 比較）の
+  ジョブを古い順に最大 9 件待ちます。該当がなければすぐに `{"done": true, "waited_sec": 0, "jobs": []}` を返します。
+- `job_get(job_id, detail="summary"|"full")`。**要約（既定）:** state、engine、mode、model、effort、label、継続情報、
   `scheduled_after`、`resumable`、4,000 文字に切り詰めたレポート、最大 100 件の変更ファイル、`diff_available`、
   `skipped_count`、`hint`。実行中の GPT ジョブは `progress`（イベント数、実行コマンド数、最新メッセージ）も返します。
   **全文:** レポート全体（32,000 文字）、全変更ファイル、diff（64,000 文字）、スキップ一覧。
-- `job_list(state="all"|"active", limit 1..50、既定 20)` は、ジョブ（新しい順）と枠の使用状況を返します。
+- `job_list(state="all"|"active", limit 1..50、既定 20, label?)` は、ジョブ（新しい順）と枠の使用状況を返します。
+  `label`（直接編集モード）を指定すると、その label（大文字小文字を区別しない）のジョブだけに絞ってから `limit` を
+  適用し、`total` も絞り込み後の件数になります。`slots` は絞り込みに関係なく全体の使用状況です。
 - `job_cancel(job_id)` は、待機中・予約中のジョブを取り消すか、実行中のジョブのプロセスツリー全体を終了させます。
 - `model_list()`（引数なし）は、有効なエンジンごとに mode 別の既定の model / effort と、モデル ID と短縮名の一覧を
   返します（4.7）。
@@ -212,6 +222,8 @@ stateDiagram-v2
 - 同じセッションを 2 つのジョブが同時に使うことはありません（`session_in_use`）。
 - `action_run(after=<job_id>)` も同じ予約の仕組みを使います。編集・調査ジョブはアクションのジョブを
   `continue_from` に指定して、その出力を扱えます（常に handoff。既定のエンジンは `claude`、mode は `edit`）。
+- `continue_from` / `after` で投入したジョブは、`label` を省略すると親ジョブの `label` を引き継ぎます（一連の
+  ジョブが同じタグを保つ）。明示した `label` があればそちらを優先します。
 
 ### 4.6 ワーカー：起動引数と既定のモデル
 
@@ -366,8 +378,8 @@ __pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pyp
 プレースホルダは 1 回だけ置換されます（再展開なし）：`{input}` は `input_path` の絶対パス、`{text}`、`{output}` は
 出力先の絶対パス `<workspace>\outputs\<name>\<job_id><ext>`、`{workspace}`。URL 中の値はパーセントエンコードします。
 `action_list` が公開するのは名前・種類・説明・受け付ける入力・出力の拡張子・制限時間だけで、argv・URL・cwd・env、
-MCP サーバーやツール名は公開しません。`action_run(name, text?, input_path?, after?, wait_sec?)` の `wait_sec`
-（0〜45）は `job_submit` と同じ意味です（4.4）。ジョブのレポートには、終了コード、stdout の末尾 4,000 文字と stderr の末尾 2,000 文字、出力ファイル
+MCP サーバーやツール名は公開しません。`action_run(name, text?, input_path?, after?, wait_sec?, label?)` の
+`wait_sec`（0〜45）と `label` は `job_submit` と同じ意味です（4.4。`label` は `after` のジョブから引き継ぐ）。ジョブのレポートには、終了コード、stdout の末尾 4,000 文字と stderr の末尾 2,000 文字、出力ファイル
 （相対パスとサイズ）が入ります。例：[actions.example.json](../../actions.example.json)。
 
 ## 7. 設定
@@ -411,7 +423,7 @@ MCP サーバーやツール名は公開しません。`action_run(name, text?, 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 public_selftest.py     # OAuth、メタデータ、MCP、トークン永続化（インプロセス）
 .\.venv\Scripts\python.exe -X utf8 workspace_selftest.py  # ルート検査、除外規則、直接編集ジョブ
-.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # 偽の Claude Code CLI によるジョブ機構（wait_sec を含む）
+.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # 偽の Claude Code CLI によるジョブ機構（wait_sec・label を含む）
 .\.venv\Scripts\python.exe -X utf8 gpt_selftest.py        # 偽の Codex CLI による GPT ワーカー
 .\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json、action_admin、action_run、run-mcp（偽の MCP サーバー）
 ```

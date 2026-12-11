@@ -32,7 +32,7 @@ import action_admin
 import actions
 import jobs
 import workspace
-from jobs_selftest import invalid_params, pid_exited, wait_pid
+from jobs_selftest import BAD_LABELS, invalid_params, pid_exited, wait_pid
 
 _results: List[bool] = []
 
@@ -819,6 +819,15 @@ def check_jobs(tmp: Path, fake: Path, fake_mcp: Path, server: _Server, managers:
           run_props.get("wait_sec", {}).get("type") == "integer" and run_props["wait_sec"].get("minimum") == 0
           and run_props["wait_sec"].get("maximum") == actions.RUN_WAIT_MAX_SEC == jobs.WAIT_MAX_SEC
           and run_props["wait_sec"].get("default") == 0, run_props.get("wait_sec"))
+    label_prop = run_props.get("label", {})
+    check(f"action_run schema: optional label, a string of 1-{jobs.LABEL_MAX_CHARS} characters (RUN_LABEL_MAX_CHARS "
+          "== jobs.LABEL_MAX_CHARS) without a JSON Schema pattern (Japanese allowed); name stays the only required "
+          "argument",
+          set(run_props) == {"name", "text", "input_path", "after", "wait_sec", "label"}
+          and label_prop.get("type") == "string" and label_prop.get("minLength") == 1
+          and label_prop.get("maxLength") == actions.RUN_LABEL_MAX_CHARS == jobs.LABEL_MAX_CHARS
+          and "pattern" not in label_prop and "after" in label_prop.get("description", "")
+          and actions.ACTION_TOOLS[1]["inputSchema"].get("required") == ["name"], label_prop)
 
     # --- 2. 偽 CLI: 成功 / output_missing / 取消 ---
     text = "こんにちは {output} テスト"
@@ -847,13 +856,16 @@ def check_jobs(tmp: Path, fake: Path, fake_mcp: Path, server: _Server, managers:
           info.get("state") == "failed" and info.get("reason") == "output_missing" and info.get("exit_code") == 0
           and info.get("output") is None, (info.get("state"), info.get("reason"), info.get("output")))
 
-    jid, _, _ = run_action(m, {"name": "sleeper"})
+    jid, _, _ = run_action(m, {"name": "sleeper", "label": "睡眠テスト"})
     pid = wait_pid(pidfile)
     busy_payload, busy = job_tool(m, "action_run", {"name": "gen_text", "text": "x"})
     cancel_payload, cancel_error = job_tool(m, "job_cancel", {"job_id": jid})
     info = wait_for(m, jid)
     check("while an action runs, another action_run (without after) is busy",
           busy and busy_payload.get("error") == "busy" and busy_payload.get("active_job_id") == jid, busy_payload)
+    check("busy: active_jobs shows the running action's label",
+          [(j.get("job_id"), j.get("mode"), j.get("label")) for j in busy_payload.get("active_jobs") or []]
+          == [(jid, "action", "睡眠テスト")], busy_payload.get("active_jobs"))
     check("cancel a running action -> cancelled, the process is killed",
           pid is not None and not cancel_error and cancel_payload.get("cancel_requested") is True
           and info.get("state") == "cancelled" and pid_exited(pid),
@@ -891,6 +903,11 @@ def check_jobs(tmp: Path, fake: Path, fake_mcp: Path, server: _Server, managers:
           all(invalid_params(lambda w=w: m.call_tool("action_run", {"name": "gen_text", "text": "x", "wait_sec": w}))
               for w in (-1, jobs.WAIT_MAX_SEC + 1, "5", 1.5, True, None))
           and jobs.list_job_ids(m.root) == before_ids)
+    check("action_run with a bad label (blank, 41 characters, leading '-' / '.', symbols, emoji, control characters, "
+          "null, non-strings) -> INVALID_PARAMS; no job is created",
+          all(invalid_params(lambda b=b: m.call_tool("action_run", {"name": "gen_text", "text": "x", "label": b}))
+              for b in BAD_LABELS)
+          and jobs.list_job_ids(m.root) == before_ids)
     text = "mcp ジョブ 42"
     started = time.monotonic()
     payload, is_error = job_tool(m, "action_run", {"name": "mcp_echo", "text": text, "wait_sec": 30})
@@ -911,13 +928,23 @@ def check_jobs(tmp: Path, fake: Path, fake_mcp: Path, server: _Server, managers:
           (payload.get("state"), payload.get("reason"), payload.get("output"), report_text(payload)[-800:]))
 
     # --- 5. after による予約実行 ---
-    parent, ppay, perr = run_action(m, {"name": "slow_gen", "text": "chain"})
+    chain_label = "変換 チェーン-1.v2"
+    parent, ppay, perr = run_action(m, {"name": "slow_gen", "text": "chain", "label": f"  {chain_label}  "})
     child, cpay, cerr = run_action(m, {"name": "copy_file", "input_path": str(ppay.get("output_path") or ""),
                                        "after": parent})
     early = get(m, child)
     check("action_run(after=<active job>) is accepted as scheduled (pending, waiting for the parent)",
           not perr and not cerr and cpay.get("scheduled_after") == parent and early.get("state") == "pending"
           and early.get("waiting_for") == parent, (ppay, cpay, early))
+    check("label: action_run stores the label without the surrounding spaces and echoes it; the action scheduled "
+          "with after (no label) inherits it (reply, job_get, job.json)",
+          ppay.get("label") == chain_label and cpay.get("label") == chain_label and early.get("label") == chain_label
+          and (jobs.read_json(m.root / child / "job.json") or {}).get("label") == chain_label,
+          (ppay.get("label"), cpay.get("label"), early.get("label")))
+    payload, _ = job_tool(m, "job_wait", {"label": chain_label, "timeout_sec": 30})
+    check("job_wait(label=...) waits for the parent and the scheduled action with that label",
+          payload.get("done") is True and [j.get("job_id") for j in payload.get("jobs") or []] == [parent, child]
+          and [j.get("state") for j in payload.get("jobs") or []] == ["succeeded", "succeeded"], payload)
     pinfo = wait_for(m, parent)
     cinfo = wait_for(m, child)
     prec = jobs.read_json(m.root / parent / "job.json") or {}
@@ -930,6 +957,24 @@ def check_jobs(tmp: Path, fake: Path, fake_mcp: Path, server: _Server, managers:
           and out is not None and out.is_file() and out.read_text(encoding="utf-8") == "copied:generated:chain",
           (pinfo.get("state"), cinfo.get("state"), cinfo.get("reason"), prec.get("finished_at"),
            crec.get("started_at")))
+
+    # --- label: 終了済みのジョブへの after でも継承、明示した label が優先。job_list / job_wait で絞り込む ---
+    inherit, ipay, ierr = run_action(m, {"name": "gen_text", "text": "inherit", "after": parent, "wait_sec": 30})
+    override, opay, oerr = run_action(m, {"name": "gen_text", "text": "override", "after": parent,
+                                          "label": "別ラベル", "wait_sec": 30})
+    check("action_run(after=<finished job>): the label is inherited when omitted, an explicit label wins "
+          "(wait_sec replies with the job_get summary, which shows the label)",
+          not ierr and ipay.get("state") == "succeeded" and ipay.get("label") == chain_label
+          and not oerr and opay.get("state") == "succeeded" and opay.get("label") == "別ラベル", (ipay, opay))
+    listed, _ = job_tool(m, "job_list", {"label": chain_label})
+    other, _ = job_tool(m, "job_list", {"label": "別ラベル"})
+    check("job_list(label=...) lists only the action jobs with that label, newest first",
+          [j.get("job_id") for j in listed.get("jobs") or []] == [inherit, child, parent] and listed.get("total") == 3
+          and all(j.get("mode") == "action" and j.get("label") == chain_label for j in listed.get("jobs") or [])
+          and [j.get("job_id") for j in other.get("jobs") or []] == [override], (listed, other))
+    payload, _ = job_tool(m, "job_wait", {"label": chain_label, "timeout_sec": 30})
+    check("job_wait(label=...) when every job with that label has finished -> {done: true, waited_sec: 0, jobs: []}",
+          payload == {"done": True, "waited_sec": 0, "jobs": []}, payload)
 
     # --- wait_sec: 時間内に終わらなければ running、after の予約実行は待たずに返る ---
     started = time.monotonic()

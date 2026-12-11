@@ -119,6 +119,8 @@ design, so with `-GptAutoStart` files such as those in `.private\` can also be r
   when you also pass `-GptAutoStart`.
 - **No rollback.** Edits are applied directly. Failed, cancelled or timed-out jobs keep their partial changes.
   Use git (or backups) in the workspace.
+- **`label` is not a boundary.** A job's `label` is an arbitrary tag for finding jobs (`job_list` / `job_wait`), not
+  an authorization or isolation boundary: any token holder can see, wait for and cancel jobs of every label.
 - **Prompt injection.** Files in the workspace, web pages (GPT research) and previous reports (handoff) are input to
   the AI. Malicious content there can steer a worker within its permissions. The fixed preambles reduce, but do not
   eliminate, this risk.

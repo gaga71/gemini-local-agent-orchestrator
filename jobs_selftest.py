@@ -168,6 +168,12 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "nu
 # ゲートウェイ側の環境にだけ置く目印。ワーカーへ継承されないことを確認する。
 CANARY_ENV = {"MCP_OAUTH_CLIENT_SECRET_SHA256": "selftest-canary", "ANTHROPIC_API_KEY": "selftest-canary"}
 
+# 不正な label (前後の空白を除いても \w[\w .-]{0,39} に合わない値・文字列でない値)。actions_selftest.py も使う。
+BAD_LABELS: List[Any] = [
+    "", "   ", "a" * 41, "-x", ".x", " -x", "a/b", "a\\b", "a:b", "a<b>", "a!", "a#1", "a@b", "a,b",
+    "a\tb", "a\nb", "a\x00b", "a\x1bb", "\U0001F600", "案件‮", None, 5, True, ["a"],
+]
+
 if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
@@ -325,9 +331,11 @@ def check_static() -> None:
     sub = direct.get("job_submit", {}).get("inputSchema", {})
     sub_props = sub.get("properties", {})
     check("direct-mode job_submit schema: instruction + mode (edit / research) / continue_from / model (pattern, "
-          "max 64) / effort (low..max) / timeout_min (1-60) / wait_sec (0-45, default 0); no engine without GPT",
+          "max 64) / effort (low..max) / timeout_min (1-60) / wait_sec (0-45, default 0) / label; no engine without "
+          "GPT",
           list(direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait", "model_list"]
-          and set(sub_props) == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min", "wait_sec"}
+          and set(sub_props) == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min", "wait_sec",
+                                 "label"}
           and sub_props["mode"].get("enum") == ["edit", "research"]
           and sub_props["effort"].get("enum") == list(jobs.EFFORTS) == ["low", "medium", "high", "xhigh", "max"]
           and sub_props["model"].get("pattern") == jobs.MODEL_PATTERN and sub_props["model"].get("maxLength") == 64
@@ -346,12 +354,13 @@ def check_static() -> None:
     get_schema = direct.get("job_get", {}).get("inputSchema", {})
     wait_schema = direct.get("job_wait", {}).get("inputSchema", {})
     wait_props = wait_schema.get("properties", {})
-    check("direct-mode job_get takes detail (summary default / full); job_wait takes job_ids (1-5 job_ids) + "
-          "timeout_sec (0-45, default 30); dummy JOB_TOOLS unchanged (no detail, no job_wait)",
+    check("direct-mode job_get takes detail (summary default / full); job_wait takes job_ids (1-5 job_ids) or "
+          "label + timeout_sec (0-45, default 30), with no required argument in the schema (exactly one of job_ids / "
+          "label is checked by the server); dummy JOB_TOOLS unchanged (no detail, no job_wait)",
           set(get_schema.get("properties", {})) == {"job_id", "detail"}
           and get_schema["properties"]["detail"].get("enum") == ["summary", "full"]
           and get_schema["properties"]["detail"].get("default") == "summary"
-          and set(wait_props) == {"job_ids", "timeout_sec"} and wait_schema.get("required") == ["job_ids"]
+          and set(wait_props) == {"job_ids", "label", "timeout_sec"} and "required" not in wait_schema
           and wait_props["job_ids"].get("minItems") == 1 and wait_props["job_ids"].get("maxItems") == jobs.WAIT_MAX_IDS
           and wait_props["job_ids"].get("items", {}).get("pattern") == "^[0-9a-f]{32}$"
           and wait_props["timeout_sec"].get("maximum") == jobs.WAIT_MAX_SEC == 45
@@ -359,6 +368,30 @@ def check_static() -> None:
           and wait_schema.get("additionalProperties") is False
           and [t["name"] for t in jobs.JOB_TOOLS] == ["job_submit", "job_get", "job_cancel", "job_list"]
           and "detail" not in jobs.JOB_TOOLS[1]["inputSchema"]["properties"], (sorted(get_schema), sorted(wait_props)))
+    list_props = direct.get("job_list", {}).get("inputSchema", {}).get("properties", {})
+    label_schemas = [sub_props.get("label") or {}, list_props.get("label") or {}, wait_props.get("label") or {}]
+    check(f"label in direct mode: job_submit / job_list / job_wait take a string of 1-{jobs.LABEL_MAX_CHARS} "
+          "characters with no JSON Schema pattern (an ECMAScript \\w would refuse Japanese); job_list / job_wait "
+          "descriptions mention it; dummy job_list stays state + limit",
+          jobs.LABEL_MAX_CHARS == 40 and set(list_props) == {"state", "limit", "label"}
+          and all(s.get("type") == "string" and s.get("minLength") == 1 and s.get("maxLength") == jobs.LABEL_MAX_CHARS
+                  and "pattern" not in s for s in label_schemas)
+          and "continue_from" in (sub_props.get("label") or {}).get("description", "")
+          and "label" in direct.get("job_list", {}).get("description", "")
+          and "label" in direct.get("job_wait", {}).get("description", "")
+          and set(jobs.JOB_TOOLS[3]["inputSchema"]["properties"]) == {"state", "limit"}, label_schemas)
+
+    # --- label の形式 (前後の空白を除いてから \w[\w .-]{0,39}。日本語可・記号と制御文字は不可) ----------------
+    good_labels = {"案件A": "案件A", "  会話 2026-12_v1.2  ": "会話 2026-12_v1.2", "_x": "_x", "Ｘ１": "Ｘ１",
+                   "a" * 40: "a" * 40, "あ" * 40: "あ" * 40, " " + "b" * 40 + "\n": "b" * 40,
+                   "　全角の空白で囲む　": "全角の空白で囲む", "Straße": "Straße"}
+    check("valid_label accepts Japanese / letters / digits / spaces / '-' '_' '.' (1-40 characters) and returns "
+          "the value with the surrounding whitespace removed",
+          all(jobs.valid_label(k) == v for k, v in good_labels.items()),
+          {k: jobs.valid_label(k) for k in good_labels})
+    check("valid_label refuses empty / blank / 41 characters / a leading '-' or '.' / symbols (/ \\ : < > ! # @ , "
+          "emoji) / tab, newline, NUL, ESC and bidi controls inside / non-strings",
+          all(jobs.valid_label(b) is None for b in BAD_LABELS), [b for b in BAD_LABELS if jobs.valid_label(b)])
     model_list_tool = direct.get("model_list", {})
     check("direct-mode model_list takes no arguments (properties {}, additionalProperties false, read-only); it is "
           "a job tool (ALL_JOB_TOOL_NAMES) but not in the dummy-mode JOB_TOOLS",
@@ -625,11 +658,16 @@ def check_validation(jm: jobs.JobManager) -> None:
         {"instruction": "x", "cwd": "C:\\"}, {"instruction": "x", "model": "other"}, {"instruction": "x", "env": {}},
         {"instruction": "x", "effort": "high"}, {"instruction": "x", "mode": "research"},
         {"instruction": "x", "continue_from": "0" * 32}, {"instruction": "x", "engine": "claude"},
-        {"instruction": "x", "timeout_min": 5}, {"instruction": "x", "wait_sec": 5}, "not-an-object",
+        {"instruction": "x", "timeout_min": 5}, {"instruction": "x", "wait_sec": 5},
+        {"instruction": "x", "label": "案件"}, "not-an-object",
     ]
     check("job_submit rejects empty / too long / control chars / non-string / extra args (cwd, env; and model, "
-          "effort, mode, continue_from, engine, timeout_min, wait_sec outside the direct / GPT modes)",
+          "effort, mode, continue_from, engine, timeout_min, wait_sec, label outside the direct / GPT modes)",
           all(invalid_params(lambda a=a: jm.call_tool("job_submit", a)) for a in bad_args))
+    check("dummy mode: job_list takes no label (MCP and Python API) and submit() refuses a label",
+          invalid_params(lambda: jm.call_tool("job_list", {"label": "案件"}))
+          and invalid_params(lambda: jm.list_jobs(label="案件"))
+          and invalid_params(lambda: jm.submit("x", label="案件")))
     check("dummy mode: job_get takes no detail, job_wait / model_list / action_list / action_run are unknown tools",
           invalid_params(lambda: jm.call_tool("job_get", {"job_id": "0" * 32, "detail": "full"}))
           and invalid_params(lambda: jm.call_tool("job_wait", {"job_ids": ["0" * 32]}))
@@ -709,6 +747,11 @@ def check_public_integration(tmp: Path, managers: List[jobs.JobManager]) -> None
           "gemini-local-agent-orchestrator)",
           status == 200 and "approv" in instructions and "job_submit" in instructions
           and server_name == "gemini-local-agent-orchestrator", (server_name, instructions))
+    check("direct-mode instructions ask for one label per conversation / project and name job_list(label=...) and "
+          "job_wait(label=...) (a tag, not access control); dummy-mode instructions do not mention label",
+          "same label for every job of one conversation or project" in ps._DIRECT_INSTRUCTIONS
+          and "job_list(label=...)" in ps._DIRECT_INSTRUCTIONS and "job_wait(label=...)" in ps._DIRECT_INSTRUCTIONS
+          and "not access control" in ps._DIRECT_INSTRUCTIONS and "label" not in instructions, instructions)
     data, _ = call("read_sample", {})
     check("read_sample still works with jobs enabled",
           "DUMMY SAMPLE FILE" in str(((data.get("result") or {}).get("content") or [{}])[0].get("text")))
@@ -1202,8 +1245,8 @@ def check_direct_features(tmp: Path, managers: List[jobs.JobManager]) -> None:
           all(invalid_params(lambda a=a: v.call_tool("job_submit", {"instruction": "x", **a})) for a in bad))
     bad_list: List[Any] = [{"state": "done"}, {"state": 1}, {"limit": 0}, {"limit": jobs.LIST_MAX_LIMIT + 1},
                            {"limit": "5"}, {"limit": True}, {"limit": 1.5}, {"job_id": "0" * 32}]
-    check("job_list rejects a bad state / limit / extra args -> INVALID_PARAMS",
-          all(invalid_params(lambda a=a: v.call_tool("job_list", a)) for a in bad_list))
+    check("job_list rejects a bad state / limit / label / extra args -> INVALID_PARAMS",
+          all(invalid_params(lambda a=a: v.call_tool("job_list", a)) for a in bad_list + [{"label": "a/b"}]))
     long_model = "m" + "x-._" * 15 + "abc"  # 64 文字
     jv, is_error, payload = send(v, instruction="x", mode="research", model=long_model, effort="max")
     check("64-character model and effort 'max' accepted; job_submit echoes engine / mode / model / effort",
@@ -1905,6 +1948,207 @@ def check_wait_and_schedule(tmp: Path, managers: List[jobs.JobManager]) -> None:
           (info.get("state"), info.get("reason"), info.get("changes"), info.get("skipped")))
 
 
+def check_labels(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    """label (案件名・会話タグ): 入力検査 (日本語可・記号拒否)・保存と表示・continue_from での継承 (予約実行を含む)・
+    job_list(label=...)・job_wait(label=...)・busy の active_jobs。ワーカーは FAKE_SESSION_CLAUDE。
+    action_run の label と after での継承は actions_selftest.py で確かめる。"""
+    fake_claude = tmp / "fake_session_claude.py"
+    if not fake_claude.is_file():
+        fake_claude.write_text(FAKE_SESSION_CLAUDE, encoding="utf-8")
+    claude = session_launcher(fake_claude, jobs.claude_argv)
+    ws = tmp / "label-ws"
+    ws.mkdir()
+    (ws / "notes.txt").write_text("start\n", encoding="utf-8")
+    root = workspace.check_root(str(ws))
+
+    def new_manager(name: str, start: bool = True, **kw: Any) -> jobs.JobManager:
+        jm = jobs.JobManager(claude, root=tmp / name, poll_interval=0.05, workspace_root=root,
+                             models_path=tmp / "models-absent.json", **kw)
+        jm.prepare()
+        managers.append(jm)  # 最後に shutdown してロックを解放する
+        if start:
+            jm.start()
+        return jm
+
+    def send(jm: jobs.JobManager, **args: Any) -> Tuple[str, bool, Dict[str, Any]]:
+        payload, is_error = tool(jm, "job_submit", args)
+        return str(payload.get("job_id") or ""), is_error, payload
+
+    def listing(jm: jobs.JobManager, **args: Any) -> Dict[str, Any]:
+        return tool(jm, "job_list", args)[0]
+
+    def ids_of(payload: Dict[str, Any]) -> List[str]:
+        return [str(j.get("job_id")) for j in payload.get("jobs") or []]
+
+    def release(name: str) -> None:
+        """stdin に "WAIT:<name>" を含むワーカーを先へ進める。"""
+        (tmp / f"{name}.go").write_text("go", encoding="ascii")
+
+    # --- 入力検査 (ランナーは起動しない): 不正な label はどのツールでも INVALID_PARAMS、ジョブは作らない ----------
+    v = new_manager("label-validation", start=False)
+    before = jobs.list_job_ids(v.root)
+    check("bad labels (blank, 41 characters, leading '-' / '.', symbols, emoji, control / bidi characters, null, "
+          "non-strings) -> INVALID_PARAMS for job_submit, job_list and job_wait; no job is created",
+          all(invalid_params(lambda b=b: v.call_tool("job_submit", {"instruction": "x", "label": b}))
+              and invalid_params(lambda b=b: v.call_tool("job_list", {"label": b}))
+              and invalid_params(lambda b=b: v.call_tool("job_wait", {"label": b}))
+              for b in BAD_LABELS)
+          and jobs.list_job_ids(v.root) == before)
+    check("job_wait takes exactly one of job_ids / label: neither, both, or only timeout_sec -> INVALID_PARAMS "
+          "(MCP and Python API)",
+          invalid_params(lambda: v.call_tool("job_wait", {}))
+          and invalid_params(lambda: v.call_tool("job_wait", {"timeout_sec": 5}))
+          and invalid_params(lambda: v.call_tool("job_wait", {"job_ids": ["0" * 32], "label": "案件"}))
+          and invalid_params(lambda: v.call_tool("job_wait", {"job_ids": None, "label": "案件"}))
+          and invalid_params(lambda: v.wait(None, 5))
+          and invalid_params(lambda: v.wait(["0" * 32], 5, label="案件")))
+
+    # --- 保存と表示: 前後の空白を除いて保存、job_submit / job.json / job_get / job_list に出す (未設定は null) ------
+    j1, err1, pay1 = send(v, instruction="x", label="  会話 2026-12_v1.2  ")
+    j2, err2, pay2 = send(v, instruction="x", mode="research")
+    j3, err3, pay3 = send(v, instruction="x", mode="research", label="あ" * 40)
+    rec1 = (jobs.read_json(v.root / j1 / "job.json") or {}) if j1 else {}
+    rec2 = (jobs.read_json(v.root / j2 / "job.json") or {}) if j2 else {}
+    info1, info2 = get(v, j1), get(v, j2)
+    listed = {j.get("job_id"): j for j in listing(v).get("jobs") or []}
+    check("a Japanese label with spaces / '-' / '_' / '.' is stored without the surrounding spaces: job_submit "
+          "echoes it, job.json / job_get / job_list show it; a 40-character label is accepted; without a label "
+          "every view shows label null",
+          not (err1 or err2 or err3) and pay1.get("label") == "会話 2026-12_v1.2"
+          and rec1.get("label") == "会話 2026-12_v1.2" and info1.get("label") == "会話 2026-12_v1.2"
+          and (listed.get(j1) or {}).get("label") == "会話 2026-12_v1.2" and pay3.get("label") == "あ" * 40
+          and "label" in pay2 and pay2.get("label") is None and "label" in rec2 and rec2.get("label") is None
+          and "label" in info2 and info2.get("label") is None
+          and "label" in (listed.get(j2) or {}) and (listed.get(j2) or {}).get("label") is None,
+          (pay1, pay2, pay3.get("label"), rec1.get("label"), info1.get("label")))
+
+    # --- busy の active_jobs に label (未設定は null) ------------------------------------------------
+    _, busy_err, busy = send(v, instruction="x", label="other")
+    active = {j.get("job_id"): j.get("label") for j in busy.get("active_jobs") or []}
+    check("busy (a second edit job): active_jobs lists every active job with its label (null when unset); the "
+          "refused job is not created",
+          busy_err and busy.get("error") == "busy" and busy.get("active_job_id") == j1
+          and active == {j1: "会話 2026-12_v1.2", j2: None, j3: "あ" * 40}
+          and all("label" in j for j in busy.get("active_jobs") or [])
+          and len(jobs.list_job_ids(v.root)) == len(before) + 3, busy)
+
+    # --- continue_from での継承: 省略なら前ジョブの label、指定があればそちら (予約実行でも同じ) ------------------
+    s1, err_s, pay_s = send(v, instruction="scheduled child", continue_from=j1)
+    s2, err_o, pay_o = send(v, instruction="scheduled child", continue_from=j1, label="別案件")
+    check("continue_from a job that has not finished (scheduled): the label is inherited when omitted, an explicit "
+          "label wins (job_submit and job_get)",
+          not err_s and pay_s.get("scheduled_after") == j1 and pay_s.get("label") == "会話 2026-12_v1.2"
+          and get(v, s1).get("label") == "会話 2026-12_v1.2"
+          and not err_o and pay_o.get("label") == "別案件" and get(v, s2).get("label") == "別案件",
+          (pay_s, pay_o))
+    for jid in (s1, s2, j1, j2, j3):
+        if jid:
+            tool(v, "job_cancel", {"job_id": jid})
+
+    # --- 実行するマネージャー: 終了済みジョブからの継承と job_list(label=...) ---------------------------------
+    m = new_manager("labels")
+    p, _, ppay = send(m, instruction="EDIT label parent", label="Proj-Α")  # ギリシャ文字の大文字アルファ
+    wait_for(m, p, jobs.TERMINAL)
+    time.sleep(0.05)  # 作成時刻の順序を確実にする
+    c1, err_c1, cpay1 = send(m, instruction="EDIT inherits", continue_from=p)
+    c1info = wait_for(m, c1, jobs.TERMINAL)
+    time.sleep(0.05)
+    c2, err_c2, cpay2 = send(m, instruction="EDIT overrides", continue_from=p, label="別案件")
+    c2info = wait_for(m, c2, jobs.TERMINAL)
+    time.sleep(0.05)
+    n, _, _ = send(m, instruction="no label", mode="research")
+    wait_for(m, n, jobs.TERMINAL)
+    check("continue_from a finished job: the label is inherited when omitted (resume), an explicit label wins",
+          ppay.get("label") == "Proj-Α" and not err_c1 and cpay1.get("label") == "Proj-Α"
+          and cpay1.get("continuation") == "resume" and c1info.get("state") == "succeeded"
+          and c1info.get("label") == "Proj-Α" and not err_c2 and cpay2.get("label") == "別案件"
+          and c2info.get("label") == "別案件", (ppay, cpay1, cpay2, c1info.get("state")))
+    whole = listing(m)
+    by_label = listing(m, label="proj-α")       # casefold で一致 (Α -> α)
+    spaced = listing(m, label="  PROJ-Α  ")
+    limited = listing(m, label="Proj-Α", limit=1)
+    other = listing(m, label="別案件")
+    none = listing(m, label="no-such-label")
+    active_only = listing(m, state="active", label="Proj-Α")
+    check("job_list(label=...): only jobs with that label (case-insensitive via casefold, surrounding spaces "
+          "ignored), newest first, total = matches; limit applies after the filter; slots unchanged",
+          ids_of(whole) == [n, c2, c1, p] and whole.get("total") == 4
+          and ids_of(by_label) == [c1, p] and by_label.get("total") == 2
+          and ids_of(spaced) == [c1, p] and ids_of(limited) == [c1] and limited.get("total") == 2
+          and ids_of(other) == [c2] and other.get("total") == 1
+          and ids_of(none) == [] and none.get("total") == 0
+          and ids_of(active_only) == [] and active_only.get("total") == 0
+          and by_label.get("slots") == none.get("slots") == whole.get("slots")
+          == {"edit": "0/1", "research": "0/2", "action": "0/1"},
+          (whole, by_label, limited, other, none))
+
+    # --- job_wait(label=...): 該当なしは即座に done ----------------------------------------------------
+    started = time.monotonic()
+    payload, is_error = tool(m, "job_wait", {"label": "Proj-Α", "timeout_sec": 30})
+    elapsed = time.monotonic() - started
+    check("job_wait(label=...) with no unfinished job of that label (all finished) -> at once "
+          "{done: true, waited_sec: 0, jobs: []}",
+          not is_error and payload == {"done": True, "waited_sec": 0, "jobs": []} and elapsed < 2,
+          (payload, round(elapsed, 2)))
+
+    # --- job_wait(label=...): その時点で未終了の該当ジョブ (予約中を含む、古い順) を待つ ---------------------
+    r1, _, _ = send(m, instruction="WAIT:lb_r1 first research", mode="research", label="Straße")
+    wait_for(m, r1, {"running"})
+    time.sleep(0.05)
+    r2, _, _ = send(m, instruction="WAIT:lb_r2 second research", mode="research", label="STRASSE")
+    wait_for(m, r2, {"running"})
+    time.sleep(0.05)
+    e3, _, _ = send(m, instruction="EDIT WAIT:lb_e3 other label", label="other")
+    wait_for(m, e3, {"running"})
+    time.sleep(0.05)
+    sc, err_sc, scpay = send(m, instruction="after the first research", continue_from=r1)
+    _, busy_err, busy = send(m, instruction="EDIT while e3 runs", label="Straße")
+    active = {j.get("job_id"): j.get("label") for j in busy.get("active_jobs") or []}
+    check("busy while jobs run: active_jobs shows the labels of the running and scheduled jobs (the scheduled "
+          "job inherited its label from continue_from)",
+          not err_sc and scpay.get("label") == "Straße" and scpay.get("scheduled_after") == r1
+          and busy_err and busy.get("error") == "busy" and busy.get("active_job_id") == e3
+          and active == {r1: "Straße", r2: "STRASSE", e3: "other", sc: "Straße"}, (scpay, busy))
+    started = time.monotonic()
+    payload, is_error = tool(m, "job_wait", {"label": "strasse", "timeout_sec": 1})
+    elapsed = time.monotonic() - started
+    check("job_wait(label='strasse', timeout_sec=1): waits for the unfinished jobs labelled 'Straße' / 'STRASSE' "
+          "(casefold), oldest first, including the scheduled one and not the job of another label; done=false "
+          "after about 1 s",
+          not is_error and payload.get("done") is False and ids_of(payload) == [r1, r2, sc]
+          and [j.get("label") for j in payload.get("jobs") or []] == ["Straße", "STRASSE", "Straße"]
+          and 0.9 <= elapsed < 5 and "job_wait again" in str(payload.get("message")),
+          (payload, round(elapsed, 2)))
+    timer = threading.Timer(1.0, lambda: (release("lb_r1"), release("lb_r2")))
+    timer.start()
+    started = time.monotonic()
+    payload, is_error = tool(m, "job_wait", {"label": "STRASSE", "timeout_sec": 30})
+    elapsed = time.monotonic() - started
+    timer.join()
+    check("job_wait(label=...) returns when all of them have finished (the scheduled child ran after its parent); "
+          "the job of another label is still running",
+          not is_error and payload.get("done") is True and ids_of(payload) == [r1, r2, sc]
+          and [j.get("state") for j in payload.get("jobs") or []] == ["succeeded"] * 3
+          and 0.5 <= elapsed < 25 and "message" not in payload and get(m, e3).get("state") == "running",
+          (payload, round(elapsed, 2)))
+    release("lb_e3")
+    wait_for(m, e3, jobs.TERMINAL)
+
+    # --- job_wait(label=...) は最大 WAIT_LABEL_MAX_JOBS 件 (古い順)。超えた分は message で知らせる -------------
+    many = new_manager("label-many", start=False, max_research_jobs=jobs.WAIT_LABEL_MAX_JOBS + 2)
+    queued = [send(many, instruction=f"research {i}", mode="research", label="many")[0]
+              for i in range(jobs.WAIT_LABEL_MAX_JOBS + 1)]
+    payload, is_error = tool(many, "job_wait", {"label": "MANY", "timeout_sec": 0})
+    check(f"job_wait(label=...) waits for at most {jobs.WAIT_LABEL_MAX_JOBS} unfinished jobs (the oldest); the "
+          "message says how many were left out",
+          not is_error and all(queued) and payload.get("done") is False
+          and ids_of(payload) == queued[:jobs.WAIT_LABEL_MAX_JOBS] and payload.get("waited_sec") == 0
+          and "1 more unfinished job" in str(payload.get("message")), payload)
+    for jid in queued:
+        if jid:
+            tool(many, "job_cancel", {"job_id": jid})
+
+
 def check_direct_post_checks(tmp: Path, managers: List[jobs.JobManager]) -> None:
     """直接編集モードの編集ジョブの事後チェック: 除外名 (.git・.env*・.claude・node_modules 等) の追加・変更・削除は
     excluded_paths_modified、実行中に増えたリンク・ジャンクションは unsafe_work_tree で失敗にする。
@@ -2050,6 +2294,7 @@ def main() -> int:
                 run_scenarios(tmp, launcher, managers)
                 check_direct_features(tmp, managers)
                 check_wait_and_schedule(tmp, managers)
+                check_labels(tmp, managers)
                 check_direct_post_checks(tmp, managers)
             finally:
                 for jm in managers:

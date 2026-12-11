@@ -169,6 +169,11 @@ The newest 50 job folders are kept in `.jobs\`; older finished ones are deleted 
 | `continue_from` | 32-hex job ID | — |
 | `timeout_min` | 1–60 | 20 (never inherited) |
 | `wait_sec` | integer 0–45 (direct-edit mode only; also on `action_run`) | 0 |
+| `label` | tag for a conversation / project (direct-edit mode only; also on `action_run`): trimmed, then 1–40 characters matching Python's `\w[\w .-]{0,39}` — Unicode letters (Japanese included), digits, `_`, space, `-`, `.`; other symbols and control characters → `INVALID_PARAMS`. The JSON Schema has only `minLength` / `maxLength` (an ECMAScript `\w` pattern would reject Japanese) | the parent's label with `continue_from` (or `after`); otherwise none (`null`) |
+
+**`label`** is stored in `job.json` and echoed by `job_submit` / `action_run`, `job_get`, `job_list` and the
+`active_jobs` of a `busy` error (`null` when unset). It is a search tag only — not an authorization or isolation
+boundary: every job stays visible and controllable whatever its label.
 
 **`wait_sec`** waits for the new job in the same call, after the job has been registered and outside the manager
 lock (the same mechanism as `job_wait`, sharing its 4 waiter slots). The reply depends on the outcome:
@@ -186,13 +191,19 @@ waiting for the next poll.
 
 Other job tools:
 
-- `job_wait(job_ids[1..5], timeout_sec 0..45, default 30)` returns `done`, `waited_sec` and each job's summary as soon
-  as all listed jobs are terminal or the time is up. At most 4 waiters at once (shared with `wait_sec`).
-- `job_get(job_id, detail="summary"|"full")`. **Summary (default):** state, engine, mode, model, effort, continuation,
+- `job_wait(job_ids[1..5] | label, timeout_sec 0..45, default 30)` returns `done`, `waited_sec` and each job's summary
+  as soon as all listed jobs are terminal or the time is up. At most 4 waiters at once (shared with `wait_sec`).
+  Exactly one of `job_ids` / `label` is required (both or neither → `INVALID_PARAMS`). With `label`, it waits for the
+  jobs with that label (case-insensitive, `casefold()`) that are still pending / running (scheduled ones included) at
+  the time of the call — oldest first, at most 9; with none, it returns `{"done": true, "waited_sec": 0, "jobs": []}`
+  at once.
+- `job_get(job_id, detail="summary"|"full")`. **Summary (default):** state, engine, mode, model, effort, label, continuation,
   `scheduled_after`, `resumable`, report cut to 4,000 characters, up to 100 changed files, `diff_available`,
   `skipped_count`, a `hint`; running GPT jobs also show `progress` (events, commands run, latest message).
   **Full:** whole report (32,000 chars), all changes, diff (64,000 chars), skipped list.
-- `job_list(state="all"|"active", limit 1..50, default 20)` returns jobs (newest first) and slot usage.
+- `job_list(state="all"|"active", limit 1..50, default 20, label?)` returns jobs (newest first) and slot usage. With
+  `label` (direct-edit mode), only jobs with that label (case-insensitive) are kept before `limit` is applied, and
+  `total` counts the matches; `slots` still counts every job.
 - `job_cancel(job_id)` cancels pending / scheduled jobs or terminates a running job's whole process tree.
 - `model_list()` (no arguments) returns, per enabled engine, the default model / effort for each mode and the model
   ids with their aliases (see 4.7).
@@ -211,6 +222,8 @@ Other job tools:
 - Two jobs never use the same session concurrently (`session_in_use`).
 - `action_run(after=<job_id>)` uses the same scheduling mechanism. An edit / research job can `continue_from` an
   action job to work on its output (always a handoff; default engine `claude`, mode `edit`).
+- Without an explicit `label`, a job submitted with `continue_from` / `after` takes the parent's `label`, so a whole
+  chain keeps one tag; an explicit `label` wins.
 
 ### 4.6 Workers: arguments and default models
 
@@ -361,8 +374,8 @@ in host/port; redirects to other hosts refused), `headers`, `body` (JSON) **or**
 Placeholders, substituted once (no re-expansion): `{input}` absolute path of `input_path`, `{text}`, `{output}`
 absolute output path `<workspace>\outputs\<name>\<job_id><ext>`, `{workspace}`. URL values are percent-encoded.
 `action_list` exposes only name, type, description, accepted inputs, output extension and timeout — never argv, URL,
-cwd, env, the MCP server or tool name. `action_run(name, text?, input_path?, after?, wait_sec?)` accepts `wait_sec`
-(0–45) with the same semantics as `job_submit` (4.4). The job report contains the exit code, the last 4,000 chars of stdout and 2,000 of stderr, and the output
+cwd, env, the MCP server or tool name. `action_run(name, text?, input_path?, after?, wait_sec?, label?)` accepts
+`wait_sec` (0–45) and `label` with the same semantics as `job_submit` (4.4; `label` is inherited from `after`). The job report contains the exit code, the last 4,000 chars of stdout and 2,000 of stderr, and the output
 file (relative path, size). Example: [actions.example.json](actions.example.json).
 
 ## 7. Configuration
@@ -405,7 +418,7 @@ value. `public_server.py --check-config` validates without starting or touching 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 public_selftest.py     # OAuth, metadata, MCP, token persistence (in-process)
 .\.venv\Scripts\python.exe -X utf8 workspace_selftest.py  # root checks, exclusions, direct-edit jobs
-.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # job machinery (incl. wait_sec) with a fake Claude Code CLI
+.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # job machinery (incl. wait_sec, label) with a fake Claude Code CLI
 .\.venv\Scripts\python.exe -X utf8 gpt_selftest.py        # GPT worker with a fake Codex CLI
 .\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json, action_admin, action_run, run-mcp (fake MCP server)
 ```

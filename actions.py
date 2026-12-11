@@ -91,6 +91,7 @@ HTTP_TEXT_LIMIT_BYTES = 1024 * 1024
 HTTP_ERROR_BODY_CHARS = 2000
 RUN_SPEC_MAX_BYTES = 16 * 1024 * 1024
 RUN_WAIT_MAX_SEC = 45            # action_run の wait_sec の上限 (jobs.WAIT_MAX_SEC と同じ値。jobs は import しない)
+RUN_LABEL_MAX_CHARS = 40         # action_run の label の上限 (jobs.LABEL_MAX_CHARS と同じ値。検査は jobs が行う)
 
 MCP_PROTOCOL_VERSION = "2025-06-18"                       # initialize で提示する版 (tools/call は各版で共通)
 MCP_CLIENT_INFO = {"name": "local-action-runner", "version": "1"}
@@ -792,7 +793,9 @@ ACTION_TOOLS: List[Dict[str, Any]] = [
             "(relative to the workspace root), for example a file produced by an earlier job. Which of them an "
             "action accepts or requires is shown by action_list. after: job_id of an earlier job; this action "
             "starts only after that job has finished (use it to chain steps). wait_sec: wait for the action in "
-            f"the same call (0-{RUN_WAIT_MAX_SEC} s) and get its result directly if it finishes in time."
+            f"the same call (0-{RUN_WAIT_MAX_SEC} s) and get its result directly if it finishes in time. label: "
+            "a tag for the conversation or project (same as job_submit's label; inherited from the job named in "
+            "after when omitted)."
         ),
         "inputSchema": {
             "type": "object",
@@ -813,6 +816,16 @@ ACTION_TOOLS: List[Dict[str, Any]] = [
                         "exit_code, produced file) plus waited_sec; otherwise job_id, the current state and "
                         "waited_sec (then call job_wait). With after (a scheduled run), or while too many waits are "
                         "already in progress, it replies at once."
+                    ),
+                },
+                "label": {
+                    "type": "string", "minLength": 1, "maxLength": RUN_LABEL_MAX_CHARS,
+                    "description": (
+                        f"Optional tag naming the conversation or project (1-{RUN_LABEL_MAX_CHARS} characters: "
+                        "letters in any language such as Japanese, digits, spaces, '-', '_' and '.'; no other "
+                        "symbols). Use the same label for all jobs of one conversation or project, then filter them "
+                        "with job_list(label=...) or wait for them with job_wait(label=...). If omitted with after, "
+                        "the label of that job is kept. It is only a tag for finding jobs, not an access boundary."
                     ),
                 },
             },

@@ -223,10 +223,16 @@ def check_static() -> None:
           set(plain_dummy["job_submit"]["inputSchema"]["properties"]) == {"instruction"})
     check("dummy mode with GPT: job_submit takes instruction + engine only (no mode/continue_from/model/effort)",
           set(dummy_gpt["job_submit"]["inputSchema"]["properties"]) == {"instruction", "engine"})
-    check("direct mode without GPT: job_submit adds mode / continue_from / model / effort / timeout_min / wait_sec, "
-          "but no engine",
+    check("direct mode without GPT: job_submit adds mode / continue_from / model / effort / timeout_min / wait_sec / "
+          "label, but no engine",
           set(plain_direct["job_submit"]["inputSchema"]["properties"])
-          == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min", "wait_sec"})
+          == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min", "wait_sec", "label"})
+    check("label is direct-mode only: dummy job_submit / job_list (with or without GPT) have no label; direct "
+          "job_list and job_wait take it",
+          all("label" not in tools[name]["inputSchema"]["properties"]
+              for tools in (plain_dummy, dummy_gpt) for name in ("job_submit", "job_list"))
+          and all("label" in tools[name]["inputSchema"]["properties"]
+                  for tools in (plain_direct, gpt) for name in ("job_list", "job_wait")))
     check("direct-mode job tools (with and without GPT) end with job_wait + model_list; dummy mode has neither",
           list(gpt) == list(plain_direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait",
                                               "model_list"]
@@ -237,9 +243,11 @@ def check_static() -> None:
           and "gpt research gpt-6-luna / xhigh" in props["model"]["description"]
           and "gpt edit" not in plain_direct["job_submit"]["description"], props["model"]["description"])
     check("direct mode with GPT: job_submit takes instruction + optional engine / mode / continue_from / model / "
-          "effort / timeout_min (1-60) / wait_sec; still no path/cwd/argv/env",
+          "effort / timeout_min (1-60) / wait_sec / label (1-40, no pattern); still no path/cwd/argv/env",
           set(props) == {"instruction", "engine", "mode", "continue_from", "model", "effort", "timeout_min",
-                         "wait_sec"}
+                         "wait_sec", "label"}
+          and props["label"].get("type") == "string" and props["label"].get("minLength") == 1
+          and props["label"].get("maxLength") == jobs.LABEL_MAX_CHARS and "pattern" not in props["label"]
           and props["timeout_min"].get("type") == "integer" and props["timeout_min"].get("minimum") == 1
           and props["timeout_min"].get("maximum") == jobs.TIMEOUT_MIN_MAX == 60
           and schema["required"] == ["instruction"] and props["engine"]["enum"] == ["claude", "gpt"]

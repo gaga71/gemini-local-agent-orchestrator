@@ -60,6 +60,12 @@ job_wait は指定したジョブ (最大 WAIT_MAX_IDS 件) がすべて終わ�
 いるときは待たずに返す (waited_sec 0)。提出・終了のたびにランナーを起こす (_wake) ので開始待ちは短い。
 job_get は直接編集モードの MCP からの呼び出しでは既定で要約 (detail="summary") を返す。
 
+label (直接編集モード): job_submit / action_run は任意の label (案件名・会話タグ。前後の空白を除いて、Unicode の
+文字・数字・空白・- _ . だけの 1〜LABEL_MAX_CHARS 文字) を受け取り job.json に保存する。省略時は continue_from /
+after の親ジョブの label を引き継ぐ。job_list(label=...) は大文字小文字を区別せず (casefold) 絞り込んでから limit を
+適用し、job_wait(label=...) はその時点で未終了の該当ジョブ (最大 WAIT_LABEL_MAX_JOBS 件) を待つ。label は検索用の
+タグにすぎず、認可や分離の境界ではない (どの label のジョブも同じように見え、操作できる)。
+
 ワーカー CLI の場所: 環境変数 MCP_CLAUDE_PATH / MCP_CODEX_PATH (絶対パス) があればそれを使い、無ければ既定の
 インストール先、それも無ければ PATH 上の claude / codex を使う。バージョンが動作確認済みの版
 (CLAUDE_EXPECTED_VERSION / CODEX_EXPECTED_VERSION) と違っても標準エラーに警告を出して起動する
@@ -125,6 +131,8 @@ LIST_MAX_LIMIT = 50
 WAIT_DEFAULT_SEC = 30             # job_wait の既定の待ち時間 (秒)
 WAIT_MAX_SEC = 45                 # job_wait の上限 (MCP クライアントの応答待ちより短くする)
 WAIT_MAX_IDS = 5                  # job_wait で一度に待てるジョブ数
+WAIT_LABEL_MAX_JOBS = 9           # job_wait(label=...) で待つ未終了ジョブの上限 (古い順)
+LABEL_MAX_CHARS = 40              # job_submit / action_run の label (案件名・会話タグ) の最大文字数
 MAX_WAITERS = 4                   # 同時に待機できる job_wait / wait_sec の数 (超えたら待たずに返す)
 MAX_SCHEDULED_JOBS = 5            # 予約実行 (未終了ジョブへの continue_from / action_run の after) の同時件数
 TIMEOUT_MIN_MAX = 60              # job_submit の timeout_min の上限 (分)
@@ -143,6 +151,10 @@ SESSION_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-
 # job_submit の model: 英数字・- . _ だけの 1〜64 文字。先頭は英数字に限る ("-" 始まりは CLI のオプションと紛れるため)
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 MODEL_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+# job_submit / action_run の label (案件名・会話タグ。検索用で、認可・分離の境界ではない)。前後の空白を除いてから
+# 検査する: Unicode の文字・数字 (日本語可)・空白・- _ . だけの 1〜LABEL_MAX_CHARS 文字で、先頭は文字・数字・_。
+# 記号・制御文字は不可。JSON Schema には pattern を書かない (ECMAScript の \w は ASCII だけで日本語を拒むため)。
+LABEL_RE = re.compile(rf"\w[\w .-]{{0,{LABEL_MAX_CHARS - 1}}}")
 # job_submit の effort (Claude は --effort、Codex は -c model_reasoning_effort に渡す)
 EFFORTS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 
@@ -529,6 +541,14 @@ def valid_model(value: Any) -> Optional[str]:
 
 def valid_effort(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and value in EFFORTS else None
+
+
+def valid_label(value: Any) -> Optional[str]:
+    """label の前後の空白を除いた値。LABEL_RE に合わなければ (文字列でなければ) None。"""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if LABEL_RE.fullmatch(value) else None
 
 
 def build_child_env(source: Mapping[str, str]) -> Dict[str, str]:
@@ -1476,18 +1496,22 @@ JOB_WAIT_TOOL: Dict[str, Any] = {
         f"(default {WAIT_DEFAULT_SEC}, max {WAIT_MAX_SEC}), then return done (true when every job has finished), "
         "waited_sec and each job's state with the same summary as job_get (detail 'summary'). Use it instead of "
         "calling job_get repeatedly; if done is false, call job_wait again. Unknown job_ids are returned as "
-        "error 'not_found'."
+        "error 'not_found'. Pass exactly one of job_ids or label: label waits for the jobs with that label "
+        f"(case-insensitive) that are pending or running at the time of the call (at most {WAIT_LABEL_MAX_JOBS}, "
+        "oldest first); if there are none, it returns done=true at once with no jobs."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "job_ids": {"type": "array", "minItems": 1, "maxItems": WAIT_MAX_IDS,
                         "items": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
-                        "description": "job_ids to wait for."},
+                        "description": "job_ids to wait for (use either job_ids or label)."},
+            "label": {"type": "string", "minLength": 1, "maxLength": LABEL_MAX_CHARS,
+                      "description": ("Wait for the unfinished jobs with this label (case-insensitive) instead of "
+                                      "job_ids (use either job_ids or label).")},
             "timeout_sec": {"type": "integer", "minimum": 0, "maximum": WAIT_MAX_SEC, "default": WAIT_DEFAULT_SEC,
                             "description": f"Maximum seconds to wait (0-{WAIT_MAX_SEC})."},
         },
-        "required": ["job_ids"],
         "additionalProperties": False,
     },
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -1539,6 +1563,35 @@ WAIT_SEC_PROPERTY: Dict[str, Any] = {
 }
 
 
+# job_submit の label (直接編集モードのみ)。action_run の label は actions.ACTION_TOOLS に同じ範囲で定義する
+LABEL_PROPERTY: Dict[str, Any] = {
+    "type": "string", "minLength": 1, "maxLength": LABEL_MAX_CHARS,
+    "description": (
+        f"Optional tag naming the conversation or project (1-{LABEL_MAX_CHARS} characters: letters in any language "
+        "such as Japanese, digits, spaces, '-', '_' and '.'; no other symbols). Use the same label for all jobs of "
+        "one conversation or project, then filter them with job_list(label=...) or wait for them with "
+        "job_wait(label=...). If omitted with continue_from, the continued job's label is kept. It is only a tag "
+        "for finding jobs, not an access boundary."
+    ),
+}
+
+
+def _checked_label(value: Any) -> str:
+    """job_submit / action_run / job_list / job_wait の label (前後の空白を除いた値)。不正なら INVALID_PARAMS。"""
+    label = valid_label(value)
+    if label is None:
+        raise _invalid(f"label must be 1-{LABEL_MAX_CHARS} characters of letters (any language), digits, spaces, "
+                       "'-', '_' and '.', starting with a letter, digit or '_' (no other symbols or control "
+                       "characters)")
+    return label
+
+
+def _label_key(rec: Mapping[str, Any]) -> Optional[str]:
+    """絞り込み用の label (casefold)。label なし (旧レコードを含む) は None。"""
+    label = valid_label(rec.get("label"))
+    return label.casefold() if label is not None else None
+
+
 def _checked_wait_sec(value: Any) -> int:
     """job_submit / action_run の wait_sec (0〜WAIT_MAX_SEC の整数。bool・小数・文字列・null は不可)。"""
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= WAIT_MAX_SEC:
@@ -1563,7 +1616,7 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
     if not direct and not gpt:
         return JOB_TOOLS
     tools = copy.deepcopy(JOB_TOOLS)
-    submit, get, cancel, _listing = tools
+    submit, get, cancel, listing = tools
     props = submit["inputSchema"]["properties"]
     defaults = describe_defaults(gpt, table)
     if direct:
@@ -1590,7 +1643,9 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
             f"timeout_min sets this job's time limit (1-{TIMEOUT_MIN_MAX} minutes; default "
             f"{RUN_TIMEOUT_SEC // 60}; not inherited by continue_from). wait_sec (0-{WAIT_MAX_SEC}) waits for the "
             "job in the same call and returns its result if it finishes in time; otherwise use job_wait to wait "
-            "for jobs to finish."
+            "for jobs to finish. label tags the job with a conversation or project name (inherited by "
+            "continue_from when omitted); use the same label throughout a conversation to filter job_list and "
+            "job_wait by it."
         )
         props["instruction"]["description"] = ("What to change in the workspace (with mode 'research': what to "
                                                "investigate, review or answer).")
@@ -1613,6 +1668,12 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
         }
         cancel["description"] = ("Cancel a pending job, or stop a running job (its worker process tree is "
                                  "terminated). Changes already made in the workspace are kept (no rollback).")
+        listing["description"] += (" label (optional) lists only the jobs with that label (case-insensitive; "
+                                   "applied before limit); slots still count every job.")
+        listing["inputSchema"]["properties"]["label"] = {
+            "type": "string", "minLength": 1, "maxLength": LABEL_MAX_CHARS,
+            "description": "Only jobs with this label (case-insensitive), as given to job_submit / action_run.",
+        }
     if gpt:
         submit["description"] = submit["description"].replace(
             "Claude Code (Read/Edit/Write only)", "the chosen AI (engine: claude or gpt)", 1).replace(
@@ -1686,6 +1747,7 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
                             f"{RUN_TIMEOUT_SEC // 60}). Not inherited by continue_from."),
         }
         props["wait_sec"] = copy.deepcopy(WAIT_SEC_PROPERTY)
+        props["label"] = copy.deepcopy(LABEL_PROPERTY)
         tools.append(copy.deepcopy(JOB_WAIT_TOOL))
         tools.append(copy.deepcopy(MODEL_LIST_TOOL))
     return tools
@@ -1913,11 +1975,12 @@ class JobManager:
 
     def tool_arguments(self, name: str) -> Optional[Tuple[frozenset, frozenset]]:
         """ツールの (必須, 任意) 引数。job_submit の任意引数は設定で決まる
-        (engine は GPT 有効時、mode / continue_from / model / effort / timeout_min / wait_sec は直接編集モードの
-        ときだけ)。job_get の detail と job_wait / model_list は直接編集モードのときだけ。"""
+        (engine は GPT 有効時、mode / continue_from / model / effort / timeout_min / wait_sec / label は直接編集
+        モードのときだけ)。job_get の detail・job_list の label と job_wait / model_list は直接編集モードのときだけ。
+        job_wait の job_ids と label はどちらか一方だけが必須 (call_tool で確かめる)。"""
         direct = self.workspace_root is not None
         if name == "job_wait":
-            return (frozenset({"job_ids"}), frozenset({"timeout_sec"})) if direct else None
+            return (frozenset(), frozenset({"job_ids", "label", "timeout_sec"})) if direct else None
         if name == "model_list":
             return (frozenset(), frozenset()) if direct else None
         spec = _TOOL_ARGS.get(name)
@@ -1929,10 +1992,12 @@ class JobManager:
             if self.gpt_enabled:
                 extra.add("engine")
             if direct:
-                extra |= {"mode", "continue_from", "model", "effort", "timeout_min", "wait_sec"}
+                extra |= {"mode", "continue_from", "model", "effort", "timeout_min", "wait_sec", "label"}
             optional = optional | frozenset(extra)
         elif name == "job_get" and direct:
             optional = optional | frozenset({"detail"})
+        elif name == "job_list" and direct:
+            optional = optional | frozenset({"label"})
         return required, optional
 
     def call_tool(self, name: str, arguments: Any) -> Dict[str, Any]:
@@ -1949,6 +2014,9 @@ class JobManager:
         if not required <= set(arguments) <= required | optional:
             listed = ", ".join([*sorted(required), *(f"{o} (optional)" for o in sorted(optional))])
             raise _invalid(f"{name} takes exactly these arguments: {listed or '(none)'}")
+        # label は省略と null を区別する (null は不正な値として断る)
+        if "label" in arguments and not isinstance(arguments["label"], str):
+            raise _invalid("label must be a string")
         if name == "job_submit":
             for key in ("engine", "mode", "continue_from", "model", "effort"):
                 if key in arguments and not isinstance(arguments[key], str):
@@ -1959,14 +2027,18 @@ class JobManager:
             wait_sec = _checked_wait_sec(arguments.get("wait_sec", 0))  # 提出前に確かめる (不正ならジョブを作らない)
             result = self.submit(arguments["instruction"], arguments.get("engine"), arguments.get("mode"),
                                  arguments.get("continue_from"), arguments.get("model"), arguments.get("effort"),
-                                 arguments.get("timeout_min"))
+                                 arguments.get("timeout_min"), label=arguments.get("label"))
             return self._wait_after_submit(result, wait_sec)
         if name == "job_wait":
-            return self.wait(arguments["job_ids"], arguments.get("timeout_sec", WAIT_DEFAULT_SEC))
+            if ("job_ids" in arguments) == ("label" in arguments):
+                raise _invalid("job_wait takes exactly one of job_ids or label (not both, not neither)")
+            return self.wait(arguments.get("job_ids"), arguments.get("timeout_sec", WAIT_DEFAULT_SEC),
+                             label=arguments.get("label"))
         if name == "model_list":
             return self.list_models()
         if name == "job_list":
-            return self.list_jobs(arguments.get("state", "all"), arguments.get("limit", LIST_DEFAULT_LIMIT))
+            return self.list_jobs(arguments.get("state", "all"), arguments.get("limit", LIST_DEFAULT_LIMIT),
+                                  label=arguments.get("label"))
         job_id = arguments["job_id"]
         if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
             raise _invalid("job_id must be 32 lowercase hex characters")
@@ -1989,22 +2061,24 @@ class JobManager:
                 raise _invalid("action_list takes no arguments")
             return self.list_actions()
         if name == "action_run":
-            strings = ("name", "text", "input_path", "after")
+            strings = ("name", "text", "input_path", "after", "label")
             if "name" not in arguments or not set(arguments) <= {*strings, "wait_sec"}:
                 raise _invalid("action_run takes exactly these arguments: name, text (optional), "
-                               "input_path (optional), after (optional), wait_sec (optional)")
+                               "input_path (optional), after (optional), wait_sec (optional), label (optional)")
             for key in strings:
                 if key in arguments and not isinstance(arguments[key], str):
                     raise _invalid(f"{key} must be a string")
             wait_sec = _checked_wait_sec(arguments.get("wait_sec", 0))  # 提出前に確かめる (不正ならジョブを作らない)
             result = self.submit_action(arguments["name"], arguments.get("text"), arguments.get("input_path"),
-                                        arguments.get("after"))
+                                        arguments.get("after"), label=arguments.get("label"))
             return self._wait_after_submit(result, wait_sec)
         raise _invalid("Unknown tool")
 
     def submit(self, instruction: Any, engine: Any = None, mode: Any = None, continue_from: Any = None,
-               model: Any = None, effort: Any = None, timeout_min: Any = None) -> Dict[str, Any]:
-        """engine / mode / continue_from / model / effort / timeout_min の None は「省略」。
+               model: Any = None, effort: Any = None, timeout_min: Any = None, *, label: Any = None
+               ) -> Dict[str, Any]:
+        """engine / mode / continue_from / model / effort / timeout_min / label の None は「省略」。
+        label (直接編集モードのみ) は前後の空白を除いて保存する。省略時は continue_from の前ジョブの label を引き継ぐ。
         engine 省略時: continue_from があれば前ジョブと同じ (action ジョブなら claude)、mode="research" なら gpt
         (GPT 無効なら claude)、それ以外は claude。mode 省略時: continue_from があれば前ジョブと同じ (action ジョブ
         なら edit)、それ以外は edit。model / effort 省略時: continue_from で同じエンジンなら前ジョブと同じ、それ以外は
@@ -2037,6 +2111,10 @@ class JobManager:
             if isinstance(timeout_min, bool) or not isinstance(timeout_min, int) \
                     or not 1 <= timeout_min <= TIMEOUT_MIN_MAX:
                 raise _invalid(f"timeout_min must be an integer 1-{TIMEOUT_MIN_MAX}")
+        if label is not None:
+            if not direct:
+                raise _invalid("label is only available when the bridge edits a workspace folder")
+            label = _checked_label(label)
         timeout_sec = timeout_min * 60 if timeout_min is not None else self.run_timeout
         table = load_models(self.models_path)  # 毎回読み直す (models.json の変更に再起動なしで追従する)
         with self._lock:
@@ -2049,6 +2127,8 @@ class JobManager:
                                          "continue_from": continue_from}, is_error=True)
                 if prev.get("state") not in TERMINAL:
                     wait_for = continue_from  # 予約実行: 前ジョブが成功したら開始する (継続方法は解放時に決める)
+                if label is None:
+                    label = valid_label(prev.get("label"))  # 指定がなければ前ジョブの label を引き継ぐ
             # action ジョブの続きは常に handoff (既定は claude / edit。モデル・effort は引き継がない)
             prev_is_action = prev is not None and _task_of(prev) == TASK_ACTION
             prev_engine: Optional[str] = None
@@ -2139,7 +2219,7 @@ class JobManager:
                 rec: Dict[str, Any] = {
                     "version": 2, "job_id": job_id, "state": PENDING, "reason": None,
                     "mode": "direct" if direct else "dummy", "task": task, "auto_start": auto, "engine": engine,
-                    "model": model, "effort": effort,
+                    "model": model, "effort": effort, "label": label,
                     # 承認の期限は予約中は付けない (解放時に設定する)
                     "created_at": now, "updated_at": now,
                     "expires_at": None if auto or wait_for else now + self.approval_ttl,
@@ -2163,13 +2243,14 @@ class JobManager:
             self._cancel[job_id] = threading.Event()
             self._wake.set()  # 自動開始のジョブを次の poll_interval を待たずに始める
         payload: Dict[str, Any] = {"job_id": job_id, "state": PENDING, "engine": engine, "mode": task,
-                                   "model": model, "effort": effort}
+                                   "model": model, "effort": effort, "label": label}
         if continue_from is not None:
             payload.update(continued_from=continue_from, continuation=continuation)
         if timeout_min is not None:
             payload["timeout_min"] = timeout_min
         detail = (f"engine {engine}, mode {task}, model {model}, effort {effort}"
-                  + (f", {continuation} of {continue_from}" if continuation else ""))
+                  + (f", {continuation} of {continue_from}" if continuation else "")
+                  + (f", label {label!r}" if label is not None else ""))
         research = task == TASK_RESEARCH
         if wait_for is not None:
             _log(f"job {job_id} submitted ({detail}); scheduled after job {wait_for}")
@@ -2249,12 +2330,19 @@ class JobManager:
         return _tool_result({"job_id": job_id, "state": stored.get("state"),
                              "message": "The job has already finished."})
 
-    def list_jobs(self, state: Any = "all", limit: Any = LIST_DEFAULT_LIMIT) -> Dict[str, Any]:
-        """メモリ上の非終端ジョブ + (state="all" なら) 保存済みの job.json を新しい順に返す。"""
+    def list_jobs(self, state: Any = "all", limit: Any = LIST_DEFAULT_LIMIT, label: Any = None) -> Dict[str, Any]:
+        """メモリ上の非終端ジョブ + (state="all" なら) 保存済みの job.json を新しい順に返す。
+        label (直接編集モードのみ) を渡すと、その label (casefold で比較) のジョブだけに絞ってから limit を適用する
+        (total も絞り込み後の件数)。slots は絞り込みに関係なく全体の使用状況。"""
         if not isinstance(state, str) or state not in ("all", "active"):
             raise _invalid("state must be 'all' or 'active'")
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= LIST_MAX_LIMIT:
             raise _invalid(f"limit must be an integer 1-{LIST_MAX_LIMIT}")
+        key: Optional[str] = None
+        if label is not None:
+            if self.workspace_root is None:
+                raise _invalid("label is only available when the bridge edits a workspace folder")
+            key = _checked_label(label).casefold()
         with self._lock:
             recs: Dict[str, Dict[str, Any]] = {job_id: dict(rec) for job_id, rec in self._active.items()}
             # 予約中 (wait_for あり) のジョブは枠に数えない。action の枠は直接編集モードのときだけ出す
@@ -2268,23 +2356,40 @@ class JobManager:
                     rec = self._read_rec(job_id)
                     if rec is not None:
                         recs[job_id] = rec
-        ordered = sorted(recs.values(), key=lambda r: (_created(r), str(r.get("job_id"))), reverse=True)
+        matched = [r for r in recs.values() if key is None or _label_key(r) == key]
+        ordered = sorted(matched, key=lambda r: (_created(r), str(r.get("job_id"))), reverse=True)
         return _tool_result({"jobs": [self._summary(r) for r in ordered[:limit]], "total": len(ordered),
                              "slots": slots})
 
-    def wait(self, job_ids: Any, timeout_sec: Any = WAIT_DEFAULT_SEC) -> Dict[str, Any]:
+    def wait(self, job_ids: Any = None, timeout_sec: Any = WAIT_DEFAULT_SEC, *, label: Any = None) -> Dict[str, Any]:
         """指定したジョブがすべて終端 (または not_found) になるか、timeout_sec が過ぎるまで待つ。
+        job_ids と label はどちらか一方だけを渡す。label を渡すと、その時点で未終了 (_active にいる) の、その label
+        (casefold で比較) のジョブを古い順に最大 WAIT_LABEL_MAX_JOBS 件待つ (該当なしなら待たずに done=True)。
         同時に待機している job_wait が MAX_WAITERS 件あれば待たずに返す (done=False, waited_sec=0)。"""
-        if not isinstance(job_ids, list) or not 1 <= len(job_ids) <= WAIT_MAX_IDS:
-            raise _invalid(f"job_ids must be a list of 1-{WAIT_MAX_IDS} job_ids")
+        if (job_ids is None) == (label is None):
+            raise _invalid("job_wait takes exactly one of job_ids or label (not both, not neither)")
         ids: List[str] = []
-        for job_id in job_ids:
-            if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
-                raise _invalid("each job_id must be 32 lowercase hex characters")
-            if job_id not in ids:
-                ids.append(job_id)
+        key: Optional[str] = None
+        if label is not None:
+            key = _checked_label(label).casefold()
+        else:
+            if not isinstance(job_ids, list) or not 1 <= len(job_ids) <= WAIT_MAX_IDS:
+                raise _invalid(f"job_ids must be a list of 1-{WAIT_MAX_IDS} job_ids")
+            for job_id in job_ids:
+                if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+                    raise _invalid("each job_id must be 32 lowercase hex characters")
+                if job_id not in ids:
+                    ids.append(job_id)
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 0 <= timeout_sec <= WAIT_MAX_SEC:
             raise _invalid(f"timeout_sec must be an integer 0-{WAIT_MAX_SEC}")
+        left_out = 0  # label で該当したが上限を超えて待たなかった未終了ジョブの数
+        if key is not None:
+            with self._lock:
+                matched = sorted((r for r in self._active.values() if _label_key(r) == key), key=_created)
+            ids = [str(r["job_id"]) for r in matched[:WAIT_LABEL_MAX_JOBS]]
+            left_out = len(matched) - len(ids)
+            if not ids:
+                return _tool_result({"done": True, "waited_sec": 0, "jobs": []})
         crowded, waited, live = self._wait_ids(ids, timeout_sec)
         items: List[Dict[str, Any]] = []
         for job_id in ids:
@@ -2298,6 +2403,9 @@ class JobManager:
                                   "returned without waiting. jobs shows the current state; try again shortly.")
         elif not done:
             payload["message"] = "Not all jobs have finished yet. Call job_wait again to keep waiting."
+        if left_out > 0:
+            payload["message"] = (payload.get("message", "") + f" {left_out} more unfinished job(s) with this label "
+                                  f"were not waited for (at most {WAIT_LABEL_MAX_JOBS}, oldest first).").strip()
         return _tool_result(payload)
 
     def _wait_ids(self, job_ids: Sequence[str], timeout_sec: float
@@ -2414,11 +2522,15 @@ class JobManager:
                                   "(action_admin.py).")
         return _tool_result(payload)
 
-    def submit_action(self, name: Any, text: Any = None, input_path: Any = None, after: Any = None) -> Dict[str, Any]:
+    def submit_action(self, name: Any, text: Any = None, input_path: Any = None, after: Any = None, *,
+                      label: Any = None) -> Dict[str, Any]:
         """action_run。定義の写しを action.json、text を input.txt に保存し、自動開始のジョブとして受け付ける。
         after に未終了のジョブを指定すると予約実行 (成功したら開始、それ以外で終わったら parent_failed)。
-        input_path は開始時に作業フォルダ内で解決する (after のジョブの出力を指定できるように)。"""
+        input_path は開始時に作業フォルダ内で解決する (after のジョブの出力を指定できるように)。
+        label は前後の空白を除いて保存し、省略時は after のジョブの label を引き継ぐ。"""
         self._require_direct_for_actions()
+        if label is not None:
+            label = _checked_label(label)
         if not isinstance(name, str) or actions.name_problem(name):
             raise _invalid("name must be an action name from action_list")
         text_bytes = b""
@@ -2457,6 +2569,8 @@ class JobManager:
                 if parent is None:
                     return _tool_result({"error": "not_found", "message": "No such job (after).", "after": after},
                                         is_error=True)
+                if label is None:
+                    label = valid_label(parent.get("label"))  # 指定がなければ after のジョブの label を引き継ぐ
                 parent_state = parent.get("state")
                 if parent_state in NON_TERMINAL:
                     wait_for = after
@@ -2497,7 +2611,7 @@ class JobManager:
                 rec: Dict[str, Any] = {
                     "version": 2, "job_id": job_id, "state": PENDING, "reason": None,
                     "mode": "direct", "task": TASK_ACTION, "auto_start": True, "engine": ENGINE_ACTION,
-                    "model": None, "effort": None,
+                    "model": None, "effort": None, "label": label,
                     "created_at": now, "updated_at": now, "expires_at": None,
                     "started_at": None, "finished_at": None, "exit_code": None, "cancel_requested": False,
                     "instruction_sha256": None, "instruction_chars": 0,
@@ -2520,7 +2634,7 @@ class JobManager:
             self._cancel[job_id] = threading.Event()
             self._wake.set()  # 次の poll_interval を待たずに始める
         payload: Dict[str, Any] = {"job_id": job_id, "state": PENDING, "engine": ENGINE_ACTION,
-                                   "mode": TASK_ACTION, "action": name}
+                                   "mode": TASK_ACTION, "action": name, "label": label}
         if output_path is not None:
             payload["output_path"] = output_path
         if wait_for is not None:
@@ -2617,7 +2731,8 @@ class JobManager:
             "error": "busy", "message": message,
             "active_job_id": holders[0]["job_id"], "active_state": holders[0]["state"],
             "active_jobs": [{"job_id": r["job_id"], "state": r["state"], "engine": r.get("engine") or ENGINE_CLAUDE,
-                             "mode": _task_of(r)} for r in sorted(self._active.values(), key=_created)],
+                             "mode": _task_of(r), "label": valid_label(r.get("label"))}
+                            for r in sorted(self._active.values(), key=_created)],
         }, is_error=True)
 
     def _prune_storage(self) -> None:
@@ -2726,6 +2841,7 @@ class JobManager:
             "job_id": job_id, "state": rec.get("state"), "reason": rec.get("reason"),
             "engine": rec.get("engine") or ENGINE_CLAUDE, "mode": _task_of(rec),
             "model": rec.get("model"), "effort": rec.get("effort"),  # 旧レコードは None
+            "label": valid_label(rec.get("label")),                    # 未設定・旧レコードは None
         }
         if rec.get("mode") == "direct":
             item["target"] = "workspace"
@@ -2770,6 +2886,7 @@ class JobManager:
             "job_id": rec.get("job_id"), "state": state, "reason": rec.get("reason"),
             "engine": rec.get("engine") or ENGINE_CLAUDE, "mode": task,
             "model": rec.get("model"), "effort": rec.get("effort"),  # 旧レコードは None
+            "label": valid_label(rec.get("label")),                    # 未設定・旧レコードは None
             "created_at": iso(rec.get("created_at")), "updated_at": iso(rec.get("updated_at")),
         }
         direct = rec.get("mode") == "direct"
