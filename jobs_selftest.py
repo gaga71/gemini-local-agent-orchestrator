@@ -1305,11 +1305,11 @@ def check_direct_features(tmp: Path, managers: List[jobs.JobManager]) -> None:
     h, is_error, payload = send(g, instruction="continue on GPT", continue_from=p, engine="gpt")
     info, call, argv = finished(g, h)
     stdin = str(call.get("stdin") or "")
-    check("continue_from with another engine -> handoff; GPT defaults (gpt-6-luna / xhigh, not inherited), "
+    check("continue_from with another engine -> handoff; GPT defaults (gpt-6.1-sol / high, not inherited), "
           "mode inherited",
           not is_error and payload.get("continuation") == "handoff" and payload.get("continued_from") == p
           and payload.get("engine") == "gpt" and payload.get("mode") == "edit"
-          and payload.get("model") == "gpt-6-luna" and payload.get("effort") == "xhigh", payload)
+          and payload.get("model") == "gpt-6.1-sol" and payload.get("effort") == "high", payload)
     check("handoff stdin: handoff preamble + previous instruction / report / changed files, then the direct "
           "preamble + new instruction; a new Codex session (codex exec, not resume)",
           pinfo.get("state") == "succeeded" and info.get("state") == "succeeded"
@@ -1317,7 +1317,7 @@ def check_direct_features(tmp: Path, managers: List[jobs.JobManager]) -> None:
           and "前のジョブの指示]\nEDIT handoff source" in stdin
           and "(報告なし)" not in stdin and "- modified: notes.txt" in stdin
           and stdin.endswith(jobs.DIRECT_PREAMBLE + "continue on GPT")
-          and argv[:1] == ["exec"] and argv[1:2] != ["resume"] and opt(argv, "--model") == "gpt-6-luna"
+          and argv[:1] == ["exec"] and argv[1:2] != ["resume"] and opt(argv, "--model") == "gpt-6.1-sol"
           and 'sandbox_mode="workspace-write"' in argv and bool(h) and (g.root / h / "handoff.md").is_file()
           and info.get("continuation") == "handoff" and info.get("resumable") is True,
           (info.get("state"), info.get("reason"), argv, stdin[:300]))

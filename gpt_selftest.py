@@ -181,11 +181,11 @@ def check_static() -> None:
           and {"--ignore-user-config", "--ignore-rules", "--json", "--skip-git-repo-check"} <= set(args)
           and "--ephemeral" not in args, args)
     check("codex argv: -c sandbox_mode=\"workspace-write\", -c network_access=false, approval never, "
-          "default model gpt-6-luna / effort xhigh",
+          "default model gpt-6.1-sol / effort high",
           'sandbox_mode="workspace-write"' in cvals and "sandbox_workspace_write.network_access=false" in cvals
-          and "--sandbox" not in args and after(args, "--model") == jobs.CODEX_MODEL == "gpt-6-luna"
+          and "--sandbox" not in args and after(args, "--model") == jobs.CODEX_MODEL == "gpt-6.1-sol"
           and args.count("--model") == 1 and 'approval_policy="never"' in cvals
-          and 'model_reasoning_effort="xhigh"' in cvals and 'web_search="live"' not in cvals, args)
+          and 'model_reasoning_effort="high"' in cvals and 'web_search="live"' not in cvals, args)
     research = jobs.codex_argv("codex.exe", jobs.TASK_RESEARCH, None, False)
     rvals = c_values(research)
     check("codex argv research: -c sandbox_mode=\"read-only\" + -c web_search=\"live\", no workspace-write / "
@@ -193,7 +193,7 @@ def check_static() -> None:
           research[:2] == ["codex.exe", "exec"] and research[2] != "resume" and research[-1] == "-"
           and 'sandbox_mode="read-only"' in rvals and 'web_search="live"' in rvals
           and not any("workspace-write" in v or "network_access" in v for v in rvals)
-          and after(research, "--model") == jobs.CODEX_MODEL and "--ephemeral" not in research, research)
+          and after(research, "--model") == jobs.CODEX_RESEARCH_MODEL and "--ephemeral" not in research, research)
     sid = "0123abcd-4567-89ef-0123-456789abcdef"
     resumed = jobs.codex_argv("codex.exe", jobs.TASK_EDIT, sid, True)
     check("codex argv continue_from: 'exec resume <same args> <thread_id> -'; a missing / non-UUID thread_id "
@@ -489,7 +489,7 @@ def check_research_continue(tmp: Path, claude: jobs.SubprocessLauncher, gpt_dyn:
     jr = str(payload.get("job_id") or "")
     check("research without engine -> gpt, default model gpt-6-luna / effort xhigh",
           not is_error and payload.get("engine") == "gpt" and payload.get("mode") == "research"
-          and payload.get("model") == jobs.CODEX_MODEL and payload.get("effort") == jobs.CODEX_EFFORT, payload)
+          and payload.get("model") == jobs.CODEX_RESEARCH_MODEL and payload.get("effort") == jobs.CODEX_RESEARCH_EFFORT, payload)
     info = wait_for(r, jr)
     res = info_result(info)
     argv = [str(a) for a in res.get("argv") or []]
@@ -500,7 +500,7 @@ def check_research_continue(tmp: Path, claude: jobs.SubprocessLauncher, gpt_dyn:
           and argv[:1] == ["exec"] and "resume" not in argv and argv[-1:] == ["-"]
           and 'sandbox_mode="read-only"' in cv and 'web_search="live"' in cv
           and not any("workspace-write" in v or "network_access" in v for v in cv)
-          and after(argv, "--model") == jobs.CODEX_MODEL and 'model_reasoning_effort="xhigh"' in cv,
+          and after(argv, "--model") == jobs.CODEX_RESEARCH_MODEL and 'model_reasoning_effort="xhigh"' in cv,
           (info.get("state"), info.get("reason"), argv))
     check("GPT research: stdin = research preamble + instruction, run in the workspace",
           res.get("instruction") == jobs.RESEARCH_PREAMBLE + question and res.get("cwd") == ws.name, res.get("cwd"))
@@ -521,14 +521,14 @@ def check_research_continue(tmp: Path, claude: jobs.SubprocessLauncher, gpt_dyn:
     check("continue_from a GPT job: continuation=resume, engine / mode / model / effort inherited",
           not is_error and payload.get("continuation") == "resume" and payload.get("continued_from") == jr
           and payload.get("engine") == "gpt" and payload.get("mode") == "research"
-          and payload.get("model") == jobs.CODEX_MODEL and payload.get("effort") == jobs.CODEX_EFFORT, payload)
+          and payload.get("model") == jobs.CODEX_RESEARCH_MODEL and payload.get("effort") == jobs.CODEX_RESEARCH_EFFORT, payload)
     info = wait_for(r, jr2)
     res2 = info_result(info)
     argv2 = [str(a) for a in res2.get("argv") or []]
     check("continue_from: codex ran 'exec resume <args> <thread_id> -' with the same read-only sandbox",
           info.get("state") == "succeeded" and argv2[:2] == ["exec", "resume"] and argv2[-2:] == [thread, "-"]
           and 'sandbox_mode="read-only"' in c_values(argv2) and 'web_search="live"' in c_values(argv2)
-          and after(argv2, "--model") == jobs.CODEX_MODEL, (info.get("state"), info.get("reason"), argv2))
+          and after(argv2, "--model") == jobs.CODEX_RESEARCH_MODEL, (info.get("state"), info.get("reason"), argv2))
     rec2 = jobs.read_json(r.root / jr2 / "job.json") or {}
     check("continue_from (resume): no handoff, stdin = preamble + new instruction, same session recorded",
           res2.get("instruction") == jobs.RESEARCH_PREAMBLE + follow and not (r.root / jr2 / "handoff.md").exists()
@@ -548,7 +548,7 @@ def check_research_continue(tmp: Path, claude: jobs.SubprocessLauncher, gpt_dyn:
           and argv3[:2] == ["exec", "resume"] and argv3[-2:] == [thread, "-"]
           and 'sandbox_mode="workspace-write"' in cv3 and "sandbox_workspace_write.network_access=false" in cv3
           and 'web_search="live"' not in cv3 and 'model_reasoning_effort="low"' in cv3
-          and after(argv3, "--model") == jobs.CODEX_MODEL, (payload, info.get("state"), info.get("reason"), argv3))
+          and after(argv3, "--model") == jobs.CODEX_RESEARCH_MODEL, (payload, info.get("state"), info.get("reason"), argv3))
 
     payload, _ = tool(r, "job_submit", {"instruction": "RESUMEFAIL", "continue_from": jr})
     jf = str(payload.get("job_id") or "")

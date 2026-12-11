@@ -219,7 +219,8 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
 | --- | --- | --- |
 | claude / edit | `claude-opus-5-5` | `xhigh` |
 | claude / research | `claude-fable-5-2` | `high` |
-| gpt / edit と research | `gpt-6-luna` | `xhigh` |
+| gpt / edit | `gpt-6.1-sol` | `high` |
+| gpt / research | `gpt-6-luna` | `xhigh` |
 
 両エンジン共通の起動の詳細：
 

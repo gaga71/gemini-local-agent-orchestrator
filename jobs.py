@@ -226,8 +226,10 @@ ENV_CODEX_PATH = "MCP_CODEX_PATH"    # Codex CLI の実行ファイル (絶対�
 # 既定の場所: 自動更新で "current" の指す先が変わっても、検証済みのこの版の実体を使う
 # (この版が無ければ PATH 上の codex を使う。MCP_CODEX_PATH があればそれが最優先)
 CODEX_RELEASE_DIR = "0.171.0-x86_64-pc-windows-msvc"
-CODEX_MODEL = "gpt-6-luna"   # GPT ジョブの既定モデル (edit / research とも)
-CODEX_EFFORT = "xhigh"
+CODEX_MODEL = "gpt-6.1-sol"            # GPT edit の既定モデル
+CODEX_EFFORT = "high"
+CODEX_RESEARCH_MODEL = "gpt-6-luna"    # GPT research の既定モデル
+CODEX_RESEARCH_EFFORT = "xhigh"
 # --ignore-user-config: ~/.codex/config.toml (MCP サーバ・プラグイン等) を読まない (認証は CODEX_HOME のまま)。
 # --ignore-rules: 実行ポリシー規則を読まない。--trust は渡さない (作業フォルダ側の .codex 設定は読まれない)。
 # 承認は求めない (never)。指示文は "-" で stdin から渡す。--json のイベント列 (stdout) からレポートを作る。
@@ -263,7 +265,7 @@ DEFAULT_MODEL_EFFORT: Dict[Tuple[str, str], Tuple[str, str]] = {
     (ENGINE_CLAUDE, TASK_EDIT): (CLAUDE_MODEL, CLAUDE_EFFORT),
     (ENGINE_CLAUDE, TASK_RESEARCH): (CLAUDE_RESEARCH_MODEL, CLAUDE_RESEARCH_EFFORT),
     (ENGINE_GPT, TASK_EDIT): (CODEX_MODEL, CODEX_EFFORT),
-    (ENGINE_GPT, TASK_RESEARCH): (CODEX_MODEL, CODEX_EFFORT),
+    (ENGINE_GPT, TASK_RESEARCH): (CODEX_RESEARCH_MODEL, CODEX_RESEARCH_EFFORT),
 }
 
 
@@ -1316,7 +1318,7 @@ def describe_defaults(gpt: bool = False) -> str:
     parts = [f"claude edit {CLAUDE_MODEL} / {CLAUDE_EFFORT}",
              f"claude research {CLAUDE_RESEARCH_MODEL} / {CLAUDE_RESEARCH_EFFORT}"]
     if gpt:
-        parts.append(f"gpt (edit and research) {CODEX_MODEL} / {CODEX_EFFORT}")
+        parts.append(f"gpt edit {CODEX_MODEL} / {CODEX_EFFORT}, gpt research {CODEX_RESEARCH_MODEL} / {CODEX_RESEARCH_EFFORT}")
     return ", ".join(parts)
 
 

@@ -216,7 +216,8 @@ Defaults:
 | --- | --- | --- |
 | claude / edit | `claude-opus-5-5` | `xhigh` |
 | claude / research | `claude-fable-5-2` | `high` |
-| gpt / edit and research | `gpt-6-luna` | `xhigh` |
+| gpt / edit | `gpt-6.1-sol` | `high` |
+| gpt / research | `gpt-6-luna` | `xhigh` |
 
 Launch details common to both:
 
