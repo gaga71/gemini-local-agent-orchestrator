@@ -74,17 +74,29 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -Work
 # 起動：Claude Code のみ
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace"
 
-# 起動：Claude Code + Codex（Codex のジョブも承認なしで開始）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+# 起動：Claude Code + Codex（Codex のジョブはローカルでの承認待ち）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt
 ```
 
-`-EnableGpt` を付けて `-GptAutoStart` を付けない場合、Codex のジョブは最大 30 分間、ローカルでの承認を待ちます。
+`-EnableGpt` を付けた場合、Codex のジョブは最大 30 分間、ローカルでの承認を待ちます。
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 job_admin.py list
 .\.venv\Scripts\python.exe -X utf8 job_admin.py show <job_id>
 .\.venv\Scripts\python.exe -X utf8 job_admin.py approve <job_id>   # 却下する場合: reject <job_id>
 ```
+
+#### 任意・非推奨：`-GptAutoStart`
+
+> [!WARNING]
+> `-GptAutoStart`（`-EnableGpt` が必須）を付けると、Codex のジョブがローカルでの承認**なしで**開始します。Codex の
+> サンドボックスは**作業フォルダ外のファイルも読める**ため、トークンを持つ者が、あなたの Windows ユーザーが読める
+> 他のファイル（認証情報や、ブリッジ自身の `.private\` フォルダを含む）を GPT に読ませ、レポートで返させることが
+> できるようになります。先に [SECURITY.md](SECURITY.md) を読み、そのリスクを受け入れられる場合だけ追加してください。
+>
+> ```powershell
+> powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+> ```
 
 ### 3.5 Gemini へのカスタム連携の登録
 
@@ -212,6 +224,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninsta
 | ジョブが `resume_failed` で `failed` | CLI がセッションを再開できませんでした。`continue_from` なしで投入するか、別エンジンで継続（handoff）してください。 |
 | ジョブが `parent_failed` で `failed` | 予約元のジョブが成功しませんでした。 |
 | ジョブが `gateway_restarted` で `failed` | 実行中にサーバーが停止しました。未完了のジョブは再開されません。 |
+| 編集ジョブが `excluded_paths_modified` で `failed` | ジョブ中に `.git`、`.claude`、`.codex`、`.venv`、`node_modules`、`.env*`、鍵ファイルなどの下で追加・変更・削除がありました（ワーカーか、別のプログラムによるもの）。変更は残っています。`logs\public-server.log` に該当する相対パスが出るので、作業フォルダを信頼する前に確認してください（`git status`、`.git\hooks\` など）。 |
+| 編集ジョブが `unsafe_work_tree` で `failed` | ジョブ中に作業フォルダにリンクやジャンクションが作られました。指す先を確認し、自分で作ったものでなければ削除してください。 |
+| `action_run` が `allow_leading_dash` に触れた `invalid_input` を返す | `text` が `-` や `/` で始まり、ツールのオプションとして解釈されうる値です。言い換えるか、そのツールで問題ないと確認できた場合だけ `--allow-leading-dash` を付けてアクションを登録し直してください。 |
 | GPT ジョブが `expired` | `-GptAutoStart` が無効で、30 分以内に誰も承認しませんでした。 |
 | GPT ジョブが `gpt_usage_limit` で失敗 | ChatGPT プランの使用上限です。時間をおいて再実行してください。 |
 | アクションが `input_mismatch` / `action_invalid` で失敗 | `action_admin.py show <name>` と `action_admin.py test <name>` で確認してください。 |

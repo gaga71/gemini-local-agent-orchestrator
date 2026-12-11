@@ -369,10 +369,12 @@ def check_direct_jobs(tmp: Path, launcher: jobs.SubprocessLauncher, managers: Li
     j2, _ = submit(m, "EDIT SECRETFILE")
     info = wait_for(m, j2, jobs.TERMINAL)
     skipped = {s.get("path"): s.get("reason") for s in info.get("skipped") or []}
-    check("excluded files changed by the worker are not in the diff (listed as skipped)",
-          info.get("state") == "succeeded" and info.get("changes") == [{"path": "notes.txt", "status": "modified"}]
-          and "SECRET=changed" not in str(info.get("diff")) and skipped.get(".env") == "excluded"
-          and skipped.get(".git") == "excluded", (info.get("changes"), skipped))
+    check("excluded files changed by the worker -> failed (excluded_paths_modified); they stay out of the diff "
+          "(listed as skipped) and their contents are not reported",
+          info.get("state") == "failed" and info.get("reason") == "excluded_paths_modified"
+          and info.get("changes") == [{"path": "notes.txt", "status": "modified"}]
+          and "SECRET=changed" not in json.dumps(info, ensure_ascii=False) and skipped.get(".env") == "excluded"
+          and skipped.get(".git") == "excluded", (info.get("state"), info.get("reason"), info.get("changes"), skipped))
 
     j3, _ = submit(m, "EDIT SPAWN SLEEP")
     pid = wait_pid(wsj / "child.pid")

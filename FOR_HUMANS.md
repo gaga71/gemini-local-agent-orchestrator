@@ -73,17 +73,29 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -Work
 # Start: Claude Code only
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace"
 
-# Start: Claude Code + Codex, Codex jobs also start without approval
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+# Start: Claude Code + Codex (Codex jobs wait for your local approval)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt
 ```
 
-With `-EnableGpt` but without `-GptAutoStart`, Codex jobs wait up to 30 minutes for you to approve them locally:
+With `-EnableGpt`, Codex jobs wait up to 30 minutes for you to approve them locally:
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 job_admin.py list
 .\.venv\Scripts\python.exe -X utf8 job_admin.py show <job_id>
 .\.venv\Scripts\python.exe -X utf8 job_admin.py approve <job_id>   # or: reject <job_id>
 ```
+
+#### Optional and not recommended: `-GptAutoStart`
+
+> [!WARNING]
+> `-GptAutoStart` (requires `-EnableGpt`) makes Codex jobs start **without** your local approval. Codex's sandbox can
+> **read files outside the workspace**, so anyone holding a token could then have GPT read other files your Windows
+> user can read — credentials and the bridge's own `.private\` folder included — and return them in the report.
+> Read [SECURITY.md](SECURITY.md) first, and add it only if that risk is acceptable to you:
+>
+> ```powershell
+> powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+> ```
 
 ### 3.5 Register the connector in Gemini
 
@@ -207,6 +219,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninsta
 | Job `failed` with `resume_failed` | The CLI could not resume the session. Submit without `continue_from`, or continue with the other engine (handoff). |
 | Job `failed` with `parent_failed` | The job it was scheduled after did not succeed. |
 | Job `failed` with `gateway_restarted` | The server stopped while the job ran; unfinished jobs are not resumed. |
+| Edit job `failed` with `excluded_paths_modified` | Something under `.git`, `.claude`, `.codex`, `.venv`, `node_modules`, `.env*`, key files, … was added, changed or deleted during the job (by the worker or by another program). The changes stay; `logs\public-server.log` names the affected paths — inspect them (e.g. `git status`, `.git\hooks\`) before trusting the workspace. |
+| Edit job `failed` with `unsafe_work_tree` | A link or junction appeared in the workspace during the job. Check where it points and remove it if you did not create it. |
+| `action_run` returns `invalid_input` about `allow_leading_dash` | The `text` would start with `-` or `/` and become an option of the tool. Rephrase it, or (only if the tool is safe with that) re-register the action with `--allow-leading-dash`. |
 | GPT job `expired` | `-GptAutoStart` is off and nobody approved it within 30 minutes. |
 | GPT job fails with `gpt_usage_limit` | ChatGPT plan limit reached; retry later. |
 | Action failed with `input_mismatch` / `action_invalid` | Check `action_admin.py show <name>` and `action_admin.py test <name>`. |

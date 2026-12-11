@@ -26,8 +26,9 @@
                   model         letters, digits, - . _ (1-64 chars, starting with a letter or digit).
                   effort        low / medium / high / xhigh / max.
                 Defaults: claude edit = claude-opus-5-5 / xhigh, claude research = claude-fable-5-2 / high,
-                gpt (edit and research) = gpt-6-luna / xhigh. A continuation on the same engine keeps the
-                previous job's model / effort unless they are given.
+                gpt edit = gpt-6.1-sol / high, gpt research = gpt-6-luna / xhigh (models.json may override
+                them). A continuation on the same engine keeps the previous job's model / effort unless they
+                are given.
   -EnableGpt    Also allow job_submit engine="gpt" (MCP_GPT_ENABLED=1): GPT via the Codex CLI instead of
                 Claude Code (user config ignored). Enables jobs too. Edit jobs run in a workspace-write
                 sandbox without network; research jobs (direct-edit mode) run in a read-only sandbox with

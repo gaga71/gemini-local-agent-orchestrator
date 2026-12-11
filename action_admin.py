@@ -7,7 +7,7 @@ usage:
   python -X utf8 action_admin.py list
   python -X utf8 action_admin.py show <name>
   python -X utf8 action_admin.py add-cli <name> --desc "..." [--cwd DIR] [--input required|optional|none]
-        [--ext .txt] [--timeout 900] [--stdin] [--env K=V]... [--force] -- <exe> <args...>
+        [--ext .txt] [--timeout 900] [--stdin] [--env K=V]... [--allow-leading-dash] [--force] -- <exe> <args...>
   python -X utf8 action_admin.py add-http <name> --desc "..." --url http://127.0.0.1:8000/api/generate
         [--method POST] [--field K=V]... [--json-file PATH] [--body-text STR] [--header K:V]...
         [--response file|text] [--input required|optional|none] [--ext .json] [--timeout 300] [--force]
@@ -126,6 +126,8 @@ def _print_action(name: str, d: Dict[str, Any]) -> None:
             print(f"  [{i}] {_esc(arg)}")
         print(f"Cwd         : {_esc(d['cwd']) if d['cwd'] else '(作業フォルダ)'}")
         print(f"Stdin       : {'text を UTF-8 で渡す' if d['stdin'] else 'なし'}")
+        if d.get("allow_leading_dash"):
+            print("Leading dash: 許可 (置換した値が - や / で始まってもそのまま渡す。オプションとして解釈されうる)")
         for key, value in d["env"].items():
             print(f"Env         : {key}={_esc(value)}")
     else:
@@ -316,6 +318,8 @@ def cmd_add_cli(args: argparse.Namespace) -> int:
         defn["timeout_sec"] = args.timeout
     if args.input is not None:
         defn["input"] = args.input
+    if args.allow_leading_dash:
+        defn["allow_leading_dash"] = True
     return _register(args.name, defn, args.force)
 
 
@@ -510,6 +514,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, help=timeout_help)
     p.add_argument("--stdin", action="store_true", help="text を UTF-8 で標準入力へ渡す")
     p.add_argument("--env", action="append", default=[], metavar="K=V", help="追加の環境変数 (複数可)")
+    p.add_argument("--allow-leading-dash", action="store_true",
+                   help="置換した値が - や / で始まる引数も許可する (既定は拒否。値がツールのオプションとして解釈され"
+                        "うるため、そのツールで問題ないと確認した場合だけ指定)")
     p.add_argument("--force", action="store_true", help="同名の定義を上書きする")
     p.set_defaults(func=cmd_add_cli)
 

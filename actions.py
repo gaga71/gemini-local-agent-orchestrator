@@ -18,6 +18,11 @@ argv (先頭の実行ファイルを除く)・env の値・cwd ({workspace} の�
 body の文字列値・body_text・ヘッダ値で置換する。置換は 1 回だけで、置換後の値の中の {...} は再展開しない。
 それ以外の波かっこ (JSON 文字列など) はそのまま残る。
 
+cli の argv では、置換した値でオプションを作れないようにする: 定義の argv 要素 (先頭の実行ファイルを除く) が
+- や / で始まっていないのに、置換後に - や / (PowerShell が - と同じに扱う U+2013〜U+2015 のダッシュを含む。
+先頭の空白は無視) で始まる場合 (例: "{text}" に "--pre=x.bat") は ActionError で拒否する。定義に
+"allow_leading_dash": true があるときだけ許可する (運用者が、そのツールでは問題ないと確認した場合に限って付ける)。
+
 MCP の action_list / action_run のツール定義もここに置く (実行はジョブ機構側が行う)。
 標準ライブラリのみ。jobs を import しない。
 """
@@ -86,8 +91,12 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SECRET_ENV_PARTS: Tuple[str, ...] = ("API_KEY", "SECRET", "TOKEN", "PASSWORD")   # 親から継承しない名前 (大文字で比較)
 _BATCH_SUFFIXES = (".bat", ".cmd")
 _CMD_SPECIAL_RE = re.compile(r'["%!^&|<>\r\n]')   # .bat/.cmd の引数で cmd.exe が解釈しうる文字
+# argv の要素がこれで始まるとオプションとして解釈されうる (- と Windows の /、PowerShell が - と同じに扱う
+# en dash / em dash / horizontal bar)。置換した値でこの形になる要素は既定で拒否する (allow_leading_dash)
+OPTION_PREFIXES: Tuple[str, ...] = ("-", "/", "–", "—", "―")
 
-_CLI_KEYS = frozenset({"type", "description", "argv", "cwd", "input", "output_ext", "timeout_sec", "stdin", "env"})
+_CLI_KEYS = frozenset({"type", "description", "argv", "cwd", "input", "output_ext", "timeout_sec", "stdin", "env",
+                       "allow_leading_dash"})
 _HTTP_KEYS = frozenset({"type", "description", "method", "url", "body", "body_text", "headers", "response", "input",
                         "output_ext", "timeout_sec"})
 
@@ -234,7 +243,10 @@ def _normalize_cli(defn: Mapping[str, Any]) -> Dict[str, Any]:
         if any(k.upper() == key.upper() for k in env):
             raise ActionError(f"env name {key} appears twice")
         env[key] = _text(value, f"env {key}", MAX_ARG_CHARS, empty_ok=True)
-    return {"argv": items, "cwd": cwd, "stdin": stdin, "env": env}
+    allow_leading_dash = defn.get("allow_leading_dash", False)
+    if not isinstance(allow_leading_dash, bool):
+        raise ActionError("allow_leading_dash must be true or false")
+    return {"argv": items, "cwd": cwd, "stdin": stdin, "env": env, "allow_leading_dash": allow_leading_dash}
 
 
 def _normalize_http(defn: Mapping[str, Any]) -> Dict[str, Any]:
@@ -439,6 +451,31 @@ def check_run_inputs(defn: Mapping[str, Any], *, text: Optional[str] = "", has_i
     return None
 
 
+def _option_like(value: str) -> bool:
+    return value.lstrip().startswith(OPTION_PREFIXES)
+
+
+def leading_option_problem(defn: Mapping[str, Any], values: Mapping[str, str]) -> Optional[str]:
+    """cli の argv 要素 (先頭の実行ファイルを除く) のうち、定義では - や / で始まらないのに置換後にそう始まるもの
+    (例: "{text}" に text "--pre=x.bat") があれば理由 (英語)。置換した値がツールのオプションとして解釈され、
+    運用者の想定しない動作 (別のプログラムの実行など) をさせられるのを防ぐ。
+    定義が "allow_leading_dash": true なら検査しない。values に無いプレースホルダは、- や / で始まらない値
+    (実行時の {input} / {output} / {workspace} と同じくドライブ名から始まる絶対パス) とみなす
+    (提出時に text だけで先に確かめるため。実行時の build_invocation はすべての値で確かめる)。"""
+    if defn.get("type") != "cli" or defn.get("allow_leading_dash") is True:
+        return None
+    filled = {name: values.get(name, "C:") for name in PLACEHOLDERS}
+    for template in list(defn.get("argv") or [])[1:]:
+        if _option_like(template) or not has_placeholder(template):
+            continue  # 運用者が書いたオプション (例: --text={text}) と固定の値はそのまま
+        if _option_like(_substitute(template, filled)):
+            names = ", ".join("{" + n + "}" for n in sorted(set(_PLACEHOLDER_RE.findall(template))))
+            return (f"the value for {names} would start with '-' or '/' and could be read as an option by the "
+                    "program; pass a value that does not start with - or / (the operator can allow it by setting "
+                    '"allow_leading_dash": true on this action)')
+    return None
+
+
 def _accepts_hint(takes_text: bool, takes_input: bool) -> str:
     accepted = [n for n, ok in (("text", takes_text), ("input_path", takes_input)) if ok]
     return f" (it takes: {', '.join(accepted)})" if accepted else " (it takes no input)"
@@ -512,6 +549,9 @@ def build_invocation(defn: Mapping[str, Any], *, text: Optional[str] = "", input
     }
 
     if defn["type"] == "cli":
+        problem = leading_option_problem(defn, values)
+        if problem:
+            raise ActionError(problem)
         argv = [defn["argv"][0], *(_substitute(arg, values) for arg in defn["argv"][1:])]
         if defn.get("cwd"):
             cwd = Path(_substitute(defn["cwd"], values))

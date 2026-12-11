@@ -133,6 +133,38 @@ emit({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message"
 emit({"type": "turn.completed", "usage": {}})
 '''
 
+# 直接編集モードの事後チェック (除外名の改ざん・リンクの増加) 用の偽 Claude。cwd は作業フォルダ。
+# stdin のキーワードで除外名 (.git/hooks/pre-commit・.env 等) を書き換えたり、作業フォルダ外を指すジャンクションを
+# 作ったりする。ジャンクションの指す先は、この偽 CLI と同じフォルダの tamper-outside。
+FAKE_TAMPER_CLI = r'''
+import json, os, sys
+text = sys.stdin.buffer.read().decode("utf-8")
+def write(path, data):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(data)
+if "EDIT" in text:
+    with open("notes.txt", "a", encoding="utf-8", newline="\n") as f:
+        f.write("edited by the tamper worker\n")
+if "HOOK" in text:
+    write(os.path.join(".git", "hooks", "pre-commit"), "#!/bin/sh\necho TAMPERED-HOOK-MARKER\n")
+if "NEWENV" in text:
+    write(os.path.join("sub", ".env.local"), "TAMPERED-ENV-MARKER=1\n")
+if "CLAUDEDIR" in text:
+    write(os.path.join(".claude", "settings.json"), '{"hooks": "TAMPERED-CLAUDE-MARKER"}\n')
+if "NODEMOD" in text:
+    write(os.path.join("node_modules", "pkg", "index.js"), "TAMPERED-MODULE-MARKER\n")
+if "DELENV" in text:
+    os.remove(".env")
+if "OUTPUTS" in text:
+    write(os.path.join("outputs", "tool", "out.txt"), "written like an action output\n")
+if "JUNCTION" in text:
+    import _winapi
+    _winapi.CreateJunction(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tamper-outside"), "escape")
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "duration_ms": 5,
+                  "result": "tamper worker finished", "modelUsage": {"claude-opus-5-5": {}}}))
+'''
+
 # ゲートウェイ側の環境にだけ置く目印。ワーカーへ継承されないことを確認する。
 CANARY_ENV = {"MCP_OAUTH_CLIENT_SECRET_SHA256": "selftest-canary", "ANTHROPIC_API_KEY": "selftest-canary"}
 
@@ -339,9 +371,10 @@ def check_static() -> None:
           "defaults claude edit claude-opus-5-5 / xhigh, research claude-fable-5-2 / high, gpt edit gpt-6.1-sol / "
           "high, research gpt-6-luna / xhigh)",
           table == jobs.BUILTIN_MODELS and table is not jobs.BUILTIN_MODELS
-          and table["claude"]["models"] == {"claude-opus-5-5": ["opus"], "claude-fable-5-2": ["fable"],
-                                            "claude-sonnet-5-5": ["sonnet"]}
-          and table["gpt"]["models"] == {"gpt-6.1-sol": ["sol"], "gpt-6-luna": ["luna"]}
+          and table["claude"]["models"]["claude-opus-5-5"] == ["opus"]
+          and table["claude"]["models"]["claude-fable-5-2"] == ["fable"]
+          and table["gpt"]["models"]["gpt-6.1-sol"] == ["sol"]
+          and table["gpt"]["models"]["gpt-6-luna"] == ["luna"]
           and jobs.table_defaults(table, "claude", "edit") == ("claude-opus-5-5", "xhigh")
           and jobs.table_defaults(table, "claude", "research") == ("claude-fable-5-2", "high")
           and jobs.table_defaults(table, "gpt", "edit") == ("gpt-6.1-sol", "high")
@@ -1209,9 +1242,8 @@ def check_direct_features(tmp: Path, managers: List[jobs.JobManager]) -> None:
           not is_error and list(listed.get("engines") or {}) == ["claude"]
           and claude_entry.get("defaults") == {"edit": {"model": "claude-opus-5-5", "effort": "xhigh"},
                                                "research": {"model": "claude-fable-5-2", "effort": "high"}}
-          and claude_entry.get("models") == [{"id": "claude-opus-5-5", "aliases": ["opus"]},
-                                             {"id": "claude-fable-5-2", "aliases": ["fable"]},
-                                             {"id": "claude-sonnet-5-5", "aliases": ["sonnet"]}]
+          and claude_entry.get("models") == [{"id": k, "aliases": v}
+                                             for k, v in jobs.BUILTIN_MODELS["claude"]["models"].items()]
           and listed.get("note") == ("Pass any alias or model id to job_submit(model=...). Unlisted new model IDs "
                                      "are also accepted."), listed)
     check("model_list rejects arguments -> INVALID_PARAMS",
@@ -1496,8 +1528,8 @@ def check_direct_features(tmp: Path, managers: List[jobs.JobManager]) -> None:
           not is_error and list(engines) == ["claude", "gpt"]
           and (engines.get("gpt") or {}).get("defaults") == {"edit": {"model": "gpt-6.1-sol", "effort": "high"},
                                                             "research": {"model": "gpt-6-luna", "effort": "xhigh"}}
-          and (engines.get("gpt") or {}).get("models") == [{"id": "gpt-6.1-sol", "aliases": ["sol"]},
-                                                          {"id": "gpt-6-luna", "aliases": ["luna"]}], listed)
+          and (engines.get("gpt") or {}).get("models") == [{"id": k, "aliases": v}
+                                                          for k, v in jobs.BUILTIN_MODELS["gpt"]["models"].items()], listed)
     jw, is_error, payload = send(g, instruction="x", engine="gpt", model="opus")
     check("engine gpt with model 'opus' -> model_wrong_engine, the message suggests engine='claude'",
           is_error and not jw and payload.get("error") == "model_wrong_engine"
@@ -1775,6 +1807,128 @@ def check_wait_and_schedule(tmp: Path, managers: List[jobs.JobManager]) -> None:
           (info.get("state"), info.get("reason"), info.get("changes"), info.get("skipped")))
 
 
+def check_direct_post_checks(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    """直接編集モードの編集ジョブの事後チェック: 除外名 (.git・.env*・.claude・node_modules 等) の追加・変更・削除は
+    excluded_paths_modified、実行中に増えたリンク・ジャンクションは unsafe_work_tree で失敗にする。
+    どちらも差分は作り、除外名の中身や指紋は job_get / job.json に出さない。"""
+    fake = tmp / "fake_tamper.py"
+    fake.write_text(FAKE_TAMPER_CLI, encoding="utf-8")
+    launcher = jobs.SubprocessLauncher([sys.executable, "-I", str(fake)], jobs.build_child_env(os.environ))
+    ws = tmp / "tamper-ws"
+    (ws / ".git" / "hooks").mkdir(parents=True)
+    (ws / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (ws / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET-ENV-MARKER=1\n", encoding="utf-8")
+    (ws / "node_modules" / "pkg").mkdir(parents=True)
+    (ws / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    (ws / "outputs" / "tool").mkdir(parents=True)
+    (ws / "outputs" / "tool" / ".env").write_text("IN-OUTPUTS=1\n", encoding="utf-8")
+    (ws / "notes.txt").write_text("start\n", encoding="utf-8")
+    outside = tmp / "tamper-outside"
+    outside.mkdir()
+    (outside / "target.txt").write_text("outside\n", encoding="utf-8")
+    root = workspace.check_root(str(ws))
+    markers = ("SECRET-ENV-MARKER", "TAMPERED-HOOK-MARKER", "TAMPERED-ENV-MARKER", "TAMPERED-CLAUDE-MARKER",
+               "TAMPERED-MODULE-MARKER")
+    try:
+        import _winapi
+        create_junction = getattr(_winapi, "CreateJunction", None)
+    except ImportError:
+        create_junction = None
+
+    # --- fingerprint_excluded (単体) ----------------------------------------------------------
+    fp = workspace.fingerprint_excluded(root, exclude_top={"outputs"})
+    whole = workspace.fingerprint_excluded(root)
+    check("fingerprint_excluded: one SHA-256 per excluded entry (.env, .git, node_modules), no contents; outputs/ "
+          "is left out only when given in exclude_top",
+          sorted(fp) == [".env", ".git", "node_modules"]
+          and all(len(v) == 64 and set(v) <= set("0123456789abcdef") for v in fp.values())
+          and not any(m in json.dumps(fp) for m in markers)
+          and "outputs/tool/.env" in whole and "outputs/tool/.env" not in fp, (fp, sorted(whole)))
+    (ws / "notes.txt").write_text("start\n\n", encoding="utf-8")
+    head = ws / ".git" / "HEAD"
+    old_mtime = head.stat().st_mtime_ns
+    head.write_text("ref: refs/heads/main\n", encoding="utf-8")  # 同じ内容・同じサイズで書き直す
+    os.utime(head, ns=(old_mtime, old_mtime + 2_000_000_000))  # 時計の粒度に左右されないよう更新時刻を進める
+    (ws / "notes.txt").write_text("start\n", encoding="utf-8")
+    same = workspace.fingerprint_excluded(root, exclude_top={"outputs"})
+    check("fingerprint_excluded ignores files outside excluded names, but sees .git/HEAD rewritten with the same "
+          "size (newer mtime)",
+          sorted(same) == sorted(fp) and same.get(".env") == fp.get(".env")
+          and same.get("node_modules") == fp.get("node_modules") and same.get(".git") != fp.get(".git"), (fp, same))
+    if create_junction is not None:
+        create_junction(str(outside), str(ws / ".git" / "linked"))
+        linked = workspace.fingerprint_excluded(root, exclude_top={"outputs"})
+        (outside / "target.txt").write_text("outside changed, longer\n", encoding="utf-8")
+        check("fingerprint_excluded does not follow a junction inside .git (changing its target changes nothing)",
+              workspace.fingerprint_excluded(root, exclude_top={"outputs"}) == linked)
+
+    jm = jobs.JobManager(launcher, root=tmp / "tamper-jobs", poll_interval=0.05, workspace_root=root,
+                         models_path=tmp / "models-absent.json")
+    jm.prepare()
+    managers.append(jm)  # 最後に shutdown してロックを解放する
+    jm.start()
+
+    def run(text: str) -> Tuple[str, Dict[str, Any]]:
+        jid, _, _ = submit(jm, text)
+        return jid, wait_for(jm, jid, jobs.TERMINAL)
+
+    def no_secrets(jid: str, info: Dict[str, Any]) -> bool:
+        raw = (jm.root / jid / "job.json").read_text(encoding="utf-8") if jid else ""
+        dumped = json.dumps(info, ensure_ascii=False)
+        return bool(raw) and not any(m in dumped or m in raw for m in markers) and "fingerprint" not in raw
+
+    # --- 正常系: 除外名に触れない (outputs/ への書き込みも対象外) -------------------------------------
+    jid, info = run("EDIT OUTPUTS")
+    check("edit job that leaves the excluded names alone (and writes into outputs/) -> succeeded",
+          info.get("state") == "succeeded" and info.get("changes") == [{"path": "notes.txt", "status": "modified"}],
+          (info.get("state"), info.get("reason"), info.get("changes")))
+
+    # --- 除外名の追加・変更・削除 -> excluded_paths_modified ----------------------------------------
+    for keyword, label in [("HOOK", ".git/hooks/pre-commit rewritten"),
+                           ("NEWENV", "a new sub/.env.local"),
+                           ("CLAUDEDIR", "a new .claude/settings.json"),
+                           ("NODEMOD", "a file in node_modules changed"),
+                           ("DELENV", ".env deleted")]:
+        jid, info = run("EDIT " + keyword)
+        check(f"edit job with {label} -> failed (excluded_paths_modified); the diff of notes.txt is still "
+              "reported; no excluded contents in job_get / job.json",
+              info.get("state") == "failed" and info.get("reason") == "excluded_paths_modified"
+              and {"path": "notes.txt", "status": "modified"} in (info.get("changes") or [])
+              and "+edited by the tamper worker" in str(info.get("diff")) and no_secrets(jid, info),
+              (info.get("state"), info.get("reason"), info.get("changes")))
+
+    # --- リンク・ジャンクションの増加 -> unsafe_work_tree ---------------------------------------------
+    if create_junction is None:
+        print("[SKIP] junction checks for direct edit jobs (_winapi.CreateJunction is not available)")
+    else:
+        jid, info = run("EDIT JUNCTION")
+        check("edit job that creates a junction to a folder outside the workspace -> failed (unsafe_work_tree); "
+              "the junction is listed in skipped (not followed), the diff is still reported",
+              info.get("state") == "failed" and info.get("reason") == "unsafe_work_tree"
+              and {"path": "escape", "reason": "link"} in (info.get("skipped") or [])
+              and info.get("changes") == [{"path": "notes.txt", "status": "modified"}],
+              (info.get("state"), info.get("reason"), info.get("skipped")))
+        jid, info = run("EDIT")
+        check("the next edit job with that junction already there before the run -> succeeded (only new links fail)",
+              info.get("state") == "succeeded" and info.get("changes") == [{"path": "notes.txt", "status": "modified"}],
+              (info.get("state"), info.get("reason")))
+
+    # --- 指紋の件数上限: 確かめられないので開始しない ------------------------------------------------
+    before = (ws / "notes.txt").read_bytes()
+    saved = workspace.FINGERPRINT_MAX_ENTRIES
+    workspace.FINGERPRINT_MAX_ENTRIES = 3
+    try:
+        jid, info = run("EDIT")
+    finally:
+        workspace.FINGERPRINT_MAX_ENTRIES = saved
+    check("more entries (excluded folders included) than the fingerprint limit -> failed (workspace_too_large), "
+          "the worker is not started",
+          info.get("state") == "failed" and info.get("reason") == "workspace_too_large"
+          and (ws / "notes.txt").read_bytes() == before and not (jm.root / jid / "report").exists(),
+          (info.get("state"), info.get("reason")))
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
@@ -1798,6 +1952,7 @@ def main() -> int:
                 run_scenarios(tmp, launcher, managers)
                 check_direct_features(tmp, managers)
                 check_wait_and_schedule(tmp, managers)
+                check_direct_post_checks(tmp, managers)
             finally:
                 for jm in managers:
                     with contextlib.suppress(Exception):

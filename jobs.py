@@ -16,6 +16,10 @@ job_get で返す。
 直接編集モード (JobManager(workspace_root=...)、MCP_WORKSPACE_ROOT 設定時): 承認なしで自動開始し、
 ローカル設定の作業フォルダを cwd としてワーカーが直接編集する。実行直前に作業フォルダのスナップショットを
 .jobs/<id>/base に取り (比較専用)、実行後に同じ除外規則で差分を作る。取消しても変更は戻さない。
+除外名 (.git・.claude・.codex・.venv・node_modules・.env* など) は差分に出ない代わりに、実行前後でメタデータの
+指紋 (workspace.fingerprint_excluded。中身は読まない) を比べ、追加・変更・削除があれば excluded_paths_modified で
+失敗にする。実行前に無かったリンク・ジャンクションが増えていれば unsafe_work_tree で失敗にする。どちらも事後の
+検出で、変更は戻さない。作業フォルダの外への書き込み自体は検出しない。
 
 GPT ワーカー (JobManager(gpt_launcher=...)、MCP_GPT_ENABLED=1 のとき): job_submit の engine="gpt" で、
 Claude Code の代わりに Codex CLI (codex exec、ChatGPT プランでログイン済みのもの) が同じ作業フォルダを編集する。
@@ -467,7 +471,10 @@ CHILD_ENV_ALLOWLIST = (
     "USERNAME", "USERDOMAIN", "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "CODEX_HOME",
 )
-CHILD_ENV_FIXED = {"DISABLE_AUTOUPDATER": "1"}  # 実行中に CLI 自身が更新されないようにする
+# DISABLE_AUTOUPDATER: 実行中に CLI 自身が更新されないようにする。
+# GIT_OPTIONAL_LOCKS=0 / PYTHONDONTWRITEBYTECODE=1: ワーカー (や Codex が実行するコマンド) の git status による
+# .git/index の書き直しや __pycache__ の作成を抑える (除外名の改ざん検知 excluded_paths_modified の誤検知を減らす)。
+CHILD_ENV_FIXED = {"DISABLE_AUTOUPDATER": "1", "GIT_OPTIONAL_LOCKS": "0", "PYTHONDONTWRITEBYTECODE": "1"}
 _SECRET_NAME_PARTS = ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
 
 CREATE_SUSPENDED = 0x00000004
@@ -1689,8 +1696,10 @@ _JOB_DIR_ALLOWED = frozenset({"instruction.md", "handoff.md", "job.json", "appro
 _TMP_NAME_RE = re.compile(r"\.(job\.json|approval)\.[0-9-]+\.tmp")
 _ROOT_LOCK_NAME = ".gateway.lock"
 # 実行後チェックの理由コード。複数あれば安全性に関わるものを優先して報告する。
-_PROBLEM_PRIORITY = ("base_modified", "files_written_outside_work", "unsafe_work_tree",
+_PROBLEM_PRIORITY = ("base_modified", "files_written_outside_work", "excluded_paths_modified", "unsafe_work_tree",
                      "report_unavailable", "diff_unavailable")
+# 除外名の改ざんでログに出す除外エントリの数 (相対パスだけ。中身・指紋は出さない)
+EXCLUDED_LOG_PATHS = 10
 # ゲートウェイ側が子プロセスを止めた理由など。これらは resume_failed より優先して報告する。
 _STOP_REASONS = frozenset({"cancelled", "timeout", "output_limit", "gateway_shutdown", "gpt_usage_limit"})
 _REASON_RE = re.compile(r"[a-z_]{1,40}")
@@ -1700,6 +1709,12 @@ def _task_of(rec: Mapping[str, Any]) -> str:
     """ジョブの種類 (edit / research / action)。旧レコード (task なし) は編集ジョブ。"""
     task = rec.get("task")
     return task if task in TASKS or task == TASK_ACTION else TASK_EDIT
+
+
+def _link_paths(skipped: Any) -> set:
+    """workspace.scan / snapshot の skipped のうち、リンク・ジャンクション等 (LINK_SKIP_REASONS) の相対パス。"""
+    return {str(item.get("path")) for item in (skipped if isinstance(skipped, list) else [])
+            if isinstance(item, dict) and item.get("reason") in workspace.LINK_SKIP_REASONS}
 
 
 def _decode_output(data: bytes) -> str:
@@ -2340,7 +2355,8 @@ class JobManager:
                 _log(f"actions.json: {len(errors)} definition(s) skipped (see action_admin.py list)")
             return _tool_result({"error": "unknown_action", "message": "No such action. See action_list.",
                                  "available": sorted(defs)}, is_error=True)
-        problem = actions.check_run_inputs(defn, text=text or "", has_input=input_path is not None)
+        problem = (actions.check_run_inputs(defn, text=text or "", has_input=input_path is not None)
+                   or actions.leading_option_problem(defn, {"text": text or ""}))
         if problem:
             return _tool_result({"error": "invalid_input", "message": problem, "action": name}, is_error=True)
         ext = defn.get("output_ext") or ""
@@ -2950,6 +2966,7 @@ class JobManager:
         out = err = b""
         launched = False
         session_id: Optional[str] = None
+        excluded_before: Optional[Dict[str, str]] = None
         try:
             launcher = self.launchers.get(engine)
             if launcher is None:
@@ -2976,6 +2993,9 @@ class JobManager:
                     # outputs/ (action の出力先) はスナップショット・差分の対象外
                     manifest, skipped = workspace.snapshot(work_dir, job_dir / "base",
                                                            exclude_top=WORKSPACE_EXCLUDE_TOP)
+                    # 除外名 (.git・.env* など。スナップショット・差分に出ない) の指紋 (中身は読まない)。
+                    # メモリにだけ持ち、実行後の指紋と比べる (_collect_results)
+                    excluded_before = workspace.fingerprint_excluded(work_dir, exclude_top=WORKSPACE_EXCLUDE_TOP)
                     with self._lock:
                         rec.update(base_manifest=manifest, skipped=skipped)
                         self._save(rec)
@@ -3040,7 +3060,7 @@ class JobManager:
         fields: Dict[str, Any] = {"exit_code": exit_code}
         problem: Optional[str] = None
         if launched:
-            problem = self._collect_results(job_dir, rec, out, err, fields)
+            problem = self._collect_results(job_dir, rec, out, err, fields, excluded_before=excluded_before)
             report = fields.get("report")
             if reason is None and engine == ENGINE_GPT and report is not None and report.get("is_error") \
                     and "usage limit" in fields.get("_result_text", "").lower():
@@ -3263,14 +3283,20 @@ class JobManager:
         return reason, exit_code, out, err
 
     def _collect_results(self, job_dir: Path, rec: Mapping[str, Any], out: bytes, err: bytes,
-                         fields: Dict[str, Any]) -> Optional[str]:
+                         fields: Dict[str, Any], *, excluded_before: Optional[Mapping[str, str]] = None
+                         ) -> Optional[str]:
         """実行後のチェックと report / diff の保存。問題があれば理由コードを返す
         (report / diff を保存できなかった場合も、検収できないため失敗として扱う)。
-        調査ジョブはスナップショットを取らないので、base の検査と差分の作成を省く。"""
+        調査ジョブはスナップショットを取らないので、base の検査と差分の作成を省く。
+        直接編集モードの編集ジョブは、さらに除外名の指紋 (excluded_before: 実行前) と実行後を比べ
+        (excluded_paths_modified)、実行前に無かったリンク・ジャンクションが作業フォルダに増えていないかを見る
+        (unsafe_work_tree)。"""
         job_id = rec["job_id"]
         direct = rec.get("mode") == "direct"
         research = _task_of(rec) == TASK_RESEARCH
         problems: List[str] = []
+        if direct and not research and self._excluded_paths_changed(job_id, excluded_before):
+            problems.append("excluded_paths_modified")
         if not research:
             try:
                 if direct:
@@ -3310,6 +3336,16 @@ class JobManager:
                     # 実行前と同じ除外規則で root を走査して比較する (除外名・リンク等は差分に出さない)
                     root = workspace.check_root(str(self.workspace_root))
                     after, fields["skipped"] = workspace.scan(root, exclude_top=WORKSPACE_EXCLUDE_TOP)
+                    # リンク・ジャンクションは差分に出ず、たどりもしないが、実行中に作られたものは作業フォルダの
+                    # 外を指しうる (後のツールや人がたどる)。実行前の skipped に無かったものがあれば失敗にする
+                    links_before = _link_paths(rec.get("skipped"))
+                    links_after = _link_paths(fields["skipped"])
+                    new_links = sorted(links_after - links_before)
+                    if new_links or len(links_after) >= workspace.SKIPPED_LINK_RECORD_LIMIT:
+                        shown = ", ".join(escape_for_terminal(p) for p in new_links[:EXCLUDED_LOG_PATHS])
+                        _log(f"job {job_id}: unsafe work tree: {len(new_links)} new link(s) / junction(s) in the "
+                             f"workspace" + (f": {shown}" if shown else " (too many links to compare)"))
+                        problems.append("unsafe_work_tree")
                     diff_text, truncated, changes = build_diff(job_dir / "base", root, rec["base_manifest"], after)
                 else:
                     diff_text, truncated, changes = build_diff(job_dir / "base", job_dir / "work",
@@ -3327,6 +3363,31 @@ class JobManager:
                 _log(f"job {job_id}: could not save the diff: {exc!r}")
                 problems.append("diff_unavailable")
         return next((p for p in _PROBLEM_PRIORITY if p in problems), None)
+
+    def _excluded_paths_changed(self, job_id: str, before: Optional[Mapping[str, str]]) -> bool:
+        """除外名 (.git・.claude・.codex・.venv・node_modules・.env* など) が実行前の指紋 (before) と違うか。
+        実行後の指紋を取れない・実行前の指紋が無いときも True (確かめられないので失敗側に倒す)。
+        ログには変わった除外エントリの相対パス (EXCLUDED_LOG_PATHS 件まで) と件数だけを出す。中身・指紋は
+        どこにも出さず、job_get には理由コード excluded_paths_modified だけが出る。"""
+        try:
+            root = workspace.check_root(str(self.workspace_root))
+            after = workspace.fingerprint_excluded(root, exclude_top=WORKSPACE_EXCLUDE_TOP)
+        except (workspace.WorkspaceError, OSError) as exc:
+            _log(f"job {job_id}: could not check the excluded paths after the run: {exc}")
+            return True
+        if before is None:
+            _log(f"job {job_id}: no fingerprint of the excluded paths from before the run")
+            return True
+        if after == before:
+            return False
+        changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+        added = sum(1 for k in changed if k not in before)
+        deleted = sum(1 for k in changed if k not in after)
+        shown = ", ".join(escape_for_terminal(k) for k in changed[:EXCLUDED_LOG_PATHS])
+        _log(f"job {job_id}: excluded paths changed during the run ({added} added, "
+             f"{len(changed) - added - deleted} modified, {deleted} deleted): {shown}"
+             + (" ..." if len(changed) > EXCLUDED_LOG_PATHS else ""))
+        return True
 
     def _save_report(self, job_dir: Path, report: Optional[Mapping[str, Any]], out: bytes, err: bytes) -> None:
         report_dir = job_dir / "report"

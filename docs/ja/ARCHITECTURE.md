@@ -133,7 +133,7 @@ stateDiagram-v2
 | ゲートウェイによる停止 | `cancelled`、`timeout`、`output_limit`（stdout + stderr で 2 MB）、`gateway_shutdown`、`gateway_restarted`、`gpt_usage_limit` |
 | ワーカーの結果 | `cli_failed`、`cli_output_invalid`、`cli_reported_error`、`resume_failed`、`launch_failed`、`cli_changed` |
 | 予約 | `parent_failed`、`handoff_unavailable`、`approval_timeout` |
-| 実行後の安全チェック | `base_modified`、`files_written_outside_work`、`unsafe_work_tree`、`report_unavailable`、`diff_unavailable` |
+| 実行後の安全チェック | `base_modified`、`files_written_outside_work`、`excluded_paths_modified`、`unsafe_work_tree`、`report_unavailable`、`diff_unavailable` |
 | 作業フォルダ | `workspace_unavailable`、`workspace_unsafe`、`workspace_too_large`、`workspace_error` |
 | アクション | `action_invalid`、`action_mismatch`、`input_mismatch`、`input_unavailable`、`action_invalid_input`、`output_unavailable` |
 
@@ -147,10 +147,16 @@ stateDiagram-v2
 ### 4.3 編集ジョブの流れ（直接編集モード）
 
 1. 作業フォルダのスナップショットを `.jobs\<id>\base` に取ります（比較専用。除外対象の名前と `outputs\` は対象外。
-   上限は 5,000 ファイル / 100 MB。リンクやジャンクションはたどりません）。
+   上限は 5,000 ファイル / 100 MB。リンクやジャンクションはたどりません）。あわせて除外対象の名前（`.git`、`.claude`、
+   `.codex`、`.venv`、`venv`、`node_modules`、`.env*`、鍵ファイルなど）の指紋を取ります。使うのは相対名・種類・
+   サイズ・更新時刻だけで、ファイルの中身は読みません。指紋はメモリ上にだけ持ちます。上限は 500,000 エントリで、
+   超えると開始前に `workspace_too_large` で失敗します。
 2. 作業フォルダを `cwd` としてワーカーを起動し、固定の前置き文の後に指示文を **stdin** で渡します。
 3. 監視：ジョブごとの制限時間（`timeout_min`、既定 20 分、最大 60 分）、出力上限、取り消し。
 4. 再走査して unified diff（上限 256 KB）と変更ファイル一覧を作り、安全チェックを行ってレポートを保存します。
+   除外対象の名前の下で追加・変更・削除があれば `excluded_paths_modified` で失敗にします（`job_get` に出るのは
+   理由コードだけ。サーバーのログには該当する除外エントリの相対パスだけを出し、中身は出しません）。実行前に
+   無かったリンクやジャンクションが増えていれば `unsafe_work_tree` で失敗にします。どちらの場合も diff は作ります。
 5. **ロールバックなし**：最終状態にかかわらず、変更は作業フォルダに残ります。
 
 ### 4.4 `job_submit` の引数
@@ -297,8 +303,12 @@ __pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pyp
 
 `type: "cli"`：`argv`（リスト。先頭がプログラム、64 項目まで。`argv[0]` にプレースホルダは不可）、`cwd`（絶対パス、
 または `{workspace}` を含む。既定は作業フォルダ）、`stdin`（真偽値。`text` を UTF-8 で標準入力へ渡す）、`env`
-（`MCP_*` は不可）。シェルを使わずに起動します。`.bat`/`.cmd` では、置換後の値に `" % ! ^ & | < >` や改行が含まれる
-場合は実行を拒否します。子プロセス（CLI、および後述の `run-http` の子プロセス）は、サーバーの環境変数から `MCP_*` と
+（`MCP_*` は不可）、`allow_leading_dash`（真偽値。既定 `false`）。シェルを使わずに起動します。`.bat`/`.cmd` では、
+置換後の値に `" % ! ^ & | < >` や改行が含まれる場合は実行を拒否します。`argv` の要素で、それ自体は `-` や `/` で
+始まらないのに置換後にそう始まるもの（例：`"{text}"` に `--pre=x.bat`。先頭の空白は無視し、PowerShell が `-` と同じに
+扱う U+2013〜U+2015 のダッシュも `-` とみなす）は、`allow_leading_dash` が `true` でない限り拒否します（`action_run` の時点で
+`invalid_input`、ジョブ開始時にも再確認）。運用者が自分でオプションの形に書いた要素（例：`--pattern={text}`）は
+対象外です。子プロセス（CLI、および後述の `run-http` の子プロセス）は、サーバーの環境変数から `MCP_*` と
 `API_KEY`・`SECRET`・`TOKEN`・`PASSWORD` を含む名前（大文字小文字は区別しない）を除いたものを継承し、そこに `env` の
 項目を書いたとおりに加えます（秘密らしい名前でも `env` で明示したものは渡します）。
 

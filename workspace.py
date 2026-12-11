@@ -6,6 +6,7 @@
 * 相対パスは 1 階層ずつ実在するエントリ名と照合する (8.3 短縮名などでは除外を回避できない)。
 * リンク・ジャンクション・ハードリンクはたどらず、読まない。
 * 秘密が入りがちな名前 (.git, .env, 鍵ファイル等) は一覧・読み取り・検索・差分の対象外。
+  その代わり、編集ジョブの前後で fingerprint_excluded (中身を読まないメタデータの指紋) を比べて改ざんを検知する。
 * MCP への応答には root の絶対パスを含めない。
 
 標準ライブラリのみ。
@@ -23,7 +24,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
+from typing import AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
 
 import server as core
 
@@ -45,6 +46,14 @@ SEARCH_QUERY_CHARS = 200
 SNAPSHOT_MAX_FILES = 5000
 SNAPSHOT_MAX_BYTES = 100 * 1024 * 1024
 SKIPPED_RECORD_LIMIT = 200
+# skipped のうちリンク・reparse point の記録は別枠で数える (他の理由の記録で枠を埋めて、新しく作られたリンクを
+# 記録から外せないように)。編集ジョブは実行前後のこの記録を比べ、増えていれば unsafe_work_tree にする。
+# _walk は reparse point (ジャンクション等) も "link" として記録する ("reparse" は区別したときのために含めておく)。
+LINK_SKIP_REASONS = frozenset({"link", "reparse"})
+SKIPPED_LINK_RECORD_LIMIT = 1000
+# fingerprint_excluded が走査するエントリ数の上限 (除外フォルダの中身を含む。node_modules などが大きくても
+# 足りる値にする)。超えたら WorkspaceLimit (改ざん検知ができないので編集ジョブを始めない)。
+FINGERPRINT_MAX_ENTRIES = 500_000
 
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _DEVICE_RE = re.compile(r"(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)",
@@ -167,14 +176,15 @@ def _open_checked(path: Path, st: os.stat_result) -> Any:
     return f
 
 
-def _walk(start: Path, start_rel: str, skipped: Optional[List[Dict[str, str]]],
+def _walk(start: Path, start_rel: str, on_skip: Optional[Callable[[str, str], None]],
           exclude_top: AbstractSet[str] = frozenset()) -> Iterator[Tuple[str, Path, os.stat_result]]:
-    """除外名・リンク・ハードリンク等を飛ばして通常ファイルを列挙する (たどらない)。
-    exclude_top (casefold 済みの名前) は start 直下 (prefix が空の階層) でだけ黙って飛ばす。"""
+    """除外名・リンク・ハードリンク等を飛ばして通常ファイルを列挙する (たどらない)。飛ばしたものは
+    on_skip(相対パス, 理由) で知らせる。exclude_top (casefold 済みの名前) は start 直下 (prefix が空の階層) で
+    だけ黙って飛ばす。"""
 
     def skip(rel: str, reason: str) -> None:
-        if skipped is not None and len(skipped) < SKIPPED_RECORD_LIMIT:
-            skipped.append({"path": rel, "reason": reason})
+        if on_skip is not None:
+            on_skip(rel, reason)
 
     stack: List[Tuple[Path, str]] = [(start, start_rel + "/" if start_rel else "")]
     while stack:
@@ -251,8 +261,16 @@ def _manifest(root: Path, dst: Optional[Path], exclude_top: Optional[Iterable[st
         os.mkdir(dst)
     manifest: Dict[str, Dict[str, Any]] = {}
     skipped: List[Dict[str, str]] = []
+    recorded = {True: 0, False: 0}  # リンク (LINK_SKIP_REASONS) か否かで別枠に数える
+
+    def skip(rel: str, reason: str) -> None:
+        link = reason in LINK_SKIP_REASONS
+        if recorded[link] < (SKIPPED_LINK_RECORD_LIMIT if link else SKIPPED_RECORD_LIMIT):
+            recorded[link] += 1
+            skipped.append({"path": rel, "reason": reason})
+
     total = 0
-    for rel, path, st in _walk(root, "", skipped, _exclude_set(exclude_top)):
+    for rel, path, st in _walk(root, "", skip, _exclude_set(exclude_top)):
         total += st.st_size
         if len(manifest) >= SNAPSHOT_MAX_FILES or total > SNAPSHOT_MAX_BYTES:
             raise WorkspaceLimit(f"the workspace exceeds {SNAPSHOT_MAX_FILES} files / "
@@ -266,8 +284,7 @@ def _manifest(root: Path, dst: Optional[Path], exclude_top: Optional[Iterable[st
         except (OSError, WorkspaceError):
             if target is not None and os.path.lexists(target):
                 os.unlink(target)  # 失敗すれば OSError のまま上げる (スナップショット失敗)
-            if len(skipped) < SKIPPED_RECORD_LIMIT:
-                skipped.append({"path": rel, "reason": "unreadable"})
+            skip(rel, "unreadable")
     return manifest, skipped
 
 
@@ -283,6 +300,113 @@ def snapshot(root: Path, dst: Path, exclude_top: AbstractSet[str] = frozenset())
     """root の対象ファイルを dst (新規作成) へコピーしながらハッシュする (差分比較用。編集には使わない)。
     exclude_top: scan と同じ (root 直下の指定フォルダをコピー・ハッシュの対象から外す)。"""
     return _manifest(root, dst, exclude_top)
+
+
+def _meta_line(rel: str, st: os.stat_result) -> bytes:
+    """指紋に入れる 1 エントリ分のメタデータ (中身は含めない)。フォルダは名前と種類だけ
+    (中のファイルの一時的な作成・削除で変わる更新時刻は入れない)。"""
+    if _is_link_like(st):
+        kind = "l"
+    elif stat.S_ISDIR(st.st_mode):
+        return f"d\0{rel}\n".encode("utf-8", "surrogatepass")
+    elif stat.S_ISREG(st.st_mode):
+        kind = "f"
+    else:
+        kind = "o"
+    return f"{kind}\0{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogatepass")
+
+
+def fingerprint_excluded(root: Path, *, exclude_top: Optional[Iterable[str]] = None) -> Dict[str, str]:
+    """除外名 (.git・.claude・.codex・.venv・venv・node_modules・.env*・鍵ファイル等) の改ざん検知用の指紋。
+    これらはスナップショット・差分に出ないので、直接編集モードの編集ジョブは実行前後でこの指紋を比べる。
+
+    返すのは {除外エントリの相対パス ("/" 区切り): SHA-256 (16 進)} だけ。値はそのエントリ以下のメタデータ
+    (相対名・種類・サイズ・更新時刻 ns。フォルダは名前と種類だけ) を決まった順に連ねたもののハッシュで、
+    ファイルの中身は読まない・返さない。root から除外名でないフォルダをたどって除外エントリを探し、見つけたら
+    その下を丸ごと指紋にする。リンク・ジャンクションはどこでもたどらない (除外エントリの中ではリンク自体の
+    メタデータだけを入れる)。読めないフォルダは目印を入れる (読める / 読めないが変わっても差になる)。
+    exclude_top (大文字小文字を区別しない。例: {"outputs"}) は root 直下で丸ごと対象外。
+    走査したエントリが FINGERPRINT_MAX_ENTRIES を超えたら WorkspaceLimit。
+
+    更新時刻とサイズで比べるので、コマンドを実行できるワーカーが更新時刻まで戻した書き換えは検出できない
+    (事後の検出であり、防止ではない)。"""
+    root = _plain_root(root)
+    top = _exclude_set(exclude_top)
+    left = [FINGERPRINT_MAX_ENTRIES]
+
+    def entries_of(directory: Path) -> Optional[List[os.DirEntry]]:
+        found: List[os.DirEntry] = []
+        try:
+            with os.scandir(directory) as it:
+                for entry in it:
+                    left[0] -= 1
+                    if left[0] < 0:
+                        raise WorkspaceLimit(f"the workspace has more than {FINGERPRINT_MAX_ENTRIES} entries "
+                                             "including excluded folders (.git, node_modules, ...); the check of "
+                                             "excluded paths cannot run")
+                    found.append(entry)
+        except OSError:
+            return None
+        found.sort(key=lambda e: e.name)
+        return found
+
+    def stat_of(entry: os.DirEntry) -> Optional[os.stat_result]:
+        try:
+            return entry.stat(follow_symlinks=False)
+        except OSError:
+            return None
+
+    def plain_dir(st: os.stat_result) -> bool:
+        return stat.S_ISDIR(st.st_mode) and not _is_link_like(st)
+
+    def unreadable(rel: str) -> bytes:
+        return f"u\0{rel}\n".encode("utf-8", "surrogatepass")
+
+    def digest_of(path: Path, st: os.stat_result) -> str:
+        digest = hashlib.sha256(_meta_line("", st))
+        if not plain_dir(st):
+            return digest.hexdigest()
+        stack: List[Tuple[Path, str]] = [(path, "")]
+        while stack:
+            directory, prefix = stack.pop()
+            found = entries_of(directory)
+            if found is None:
+                digest.update(unreadable(prefix))
+                continue
+            subdirs: List[Tuple[Path, str]] = []
+            for entry in found:
+                rel = prefix + entry.name
+                est = stat_of(entry)
+                if est is None:
+                    digest.update(unreadable(rel))
+                    continue
+                digest.update(_meta_line(rel, est))
+                if plain_dir(est):
+                    subdirs.append((Path(entry.path), rel + "/"))
+            stack.extend(reversed(subdirs))
+        return digest.hexdigest()
+
+    result: Dict[str, str] = {}
+    stack: List[Tuple[Path, str]] = [(root, "")]
+    while stack:
+        directory, prefix = stack.pop()
+        found = entries_of(directory)
+        if found is None:
+            continue  # 除外名でないフォルダが読めない (差分側の skipped に unreadable として出る)
+        subdirs: List[Tuple[Path, str]] = []
+        for entry in found:
+            if not prefix and top and entry.name.casefold() in top:
+                continue
+            st = stat_of(entry)
+            if st is None:
+                continue
+            rel = prefix + entry.name
+            if is_excluded(entry.name):
+                result[rel] = digest_of(Path(entry.path), st)
+            elif plain_dir(st):
+                subdirs.append((Path(entry.path), rel + "/"))
+        stack.extend(reversed(subdirs))
+    return result
 
 
 def list_dir(root: Path, rel: Any = "") -> Dict[str, Any]:

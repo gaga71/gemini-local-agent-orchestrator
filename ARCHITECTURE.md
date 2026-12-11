@@ -131,7 +131,7 @@ Terminal states: `succeeded`, `failed`, `cancelled`, `expired`, `rejected`. Comm
 | Stopped by the gateway | `cancelled`, `timeout`, `output_limit` (2 MB stdout+stderr), `gateway_shutdown`, `gateway_restarted`, `gpt_usage_limit` |
 | Worker result | `cli_failed`, `cli_output_invalid`, `cli_reported_error`, `resume_failed`, `launch_failed`, `cli_changed` |
 | Scheduling | `parent_failed`, `handoff_unavailable`, `approval_timeout` |
-| Post-run safety checks | `base_modified`, `files_written_outside_work`, `unsafe_work_tree`, `report_unavailable`, `diff_unavailable` |
+| Post-run safety checks | `base_modified`, `files_written_outside_work`, `excluded_paths_modified`, `unsafe_work_tree`, `report_unavailable`, `diff_unavailable` |
 | Workspace | `workspace_unavailable`, `workspace_unsafe`, `workspace_too_large`, `workspace_error` |
 | Actions | `action_invalid`, `action_mismatch`, `input_mismatch`, `input_unavailable`, `action_invalid_input`, `output_unavailable` |
 
@@ -145,10 +145,16 @@ The newest 50 job folders are kept in `.jobs\`; older finished ones are deleted 
 ### 4.3 Edit job lifecycle (direct-edit mode)
 
 1. Snapshot the workspace into `.jobs\<id>\base` (comparison only; excluded names and `outputs\` are skipped;
-   limits 5,000 files / 100 MB; links and junctions are never followed).
+   limits 5,000 files / 100 MB; links and junctions are never followed). Also fingerprint the excluded names
+   (`.git`, `.claude`, `.codex`, `.venv`, `venv`, `node_modules`, `.env*`, key files, …): relative name, type, size and
+   modification time only — file contents are never read; kept in memory only; up to 500,000 entries, otherwise the
+   job fails with `workspace_too_large` before it starts.
 2. Launch the worker with the workspace as `cwd`, the instruction on **stdin** after a fixed preamble.
 3. Supervise: per-job timeout (`timeout_min`, default 20, max 60), output limit, cancellation.
 4. Rescan, build a unified diff (256 KB cap) and the changed-file list, run the safety checks, save the report.
+   Anything added, changed or deleted under the excluded names fails the job with `excluded_paths_modified`
+   (`job_get` shows only the code; the server log lists the affected excluded paths, never their contents). A link
+   or junction that was not there before the run fails it with `unsafe_work_tree`. The diff is still produced.
 5. **No rollback**: changes stay in the workspace whatever the final state.
 
 ### 4.4 `job_submit` arguments
@@ -292,8 +298,13 @@ Common fields:
 | `timeout_sec` | 10–3600, default 600 |
 
 `type: "cli"`: `argv` (list, program first, ≤ 64 items; placeholders not allowed in `argv[0]`), `cwd` (absolute or
-containing `{workspace}`; default = workspace), `stdin` (bool: pass `text` as UTF-8 stdin), `env` (no `MCP_*`).
+containing `{workspace}`; default = workspace), `stdin` (bool: pass `text` as UTF-8 stdin), `env` (no `MCP_*`),
+`allow_leading_dash` (bool, default `false`).
 Launched without a shell; `.bat`/`.cmd` refuse substituted values containing `" % ! ^ & | < >` or newlines.
+An `argv` item that does not itself start with `-` or `/` but would after substitution (e.g. `"{text}"` with
+`--pre=x.bat`; leading spaces ignored; the en / em dashes PowerShell accepts count as `-`) is refused — at `action_run`
+as `invalid_input`, and again when the job starts — unless `allow_leading_dash` is `true`. Items the operator wrote as
+options themselves (e.g. `--pattern={text}`) are not affected.
 The child (CLI, and the `run-http` child below) inherits the server's environment minus `MCP_*` and any name
 containing `API_KEY`, `SECRET`, `TOKEN` or `PASSWORD` (case-insensitive); `env` entries are then added as written,
 even if their names look secret.

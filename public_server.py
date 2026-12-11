@@ -998,7 +998,8 @@ class CodeGrant(grants.AuthorizationCodeGrant):
 
 class RefreshGrant(grants.RefreshTokenGrant):
     """リフレッシュトークンは回転しない (Google Persistent Linking の要件)。
-    提出された refresh_token を同じ値のまま応答に返し、期限は put_token で now + 7 日に延長する。
+    提出された refresh_token を同じ値のまま応答に返し、期限は put_token で now + 30 日
+    (REFRESH_TOKEN_TTL) に延長する。
     新しい access を発行し、旧 access だけを失効させる。"""
 
     TOKEN_ENDPOINT_AUTH_METHODS = list(TOKEN_AUTH_METHODS)

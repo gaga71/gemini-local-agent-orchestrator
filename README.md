@@ -39,7 +39,7 @@ flowchart LR
 1. **Orchestrate local coding agents from Gemini** — submit edit or research jobs to Claude Code (or Codex CLI) and
    get back a report plus a unified diff.
 2. **Run in parallel with no extra approval** — 1 edit + 2 research + 1 action job at a time, started automatically
-   (Codex jobs too when `-GptAutoStart` is set; otherwise they wait for local approval).
+   (Codex jobs wait for local approval by default; see the `-GptAutoStart` warning below).
 3. **Chain and continue work** — `continue_from` resumes the same session (same engine) or hands off to the other
    engine; continuing an unfinished job schedules it to start when the parent succeeds.
 4. **Call your own tools** — commands and `127.0.0.1` HTTP APIs registered with `action_admin.py` (e.g. `count_lines`,
@@ -61,9 +61,16 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 1. `python -m venv .venv` and `.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt`
 2. `tailscale funnel --bg 8766` and note `https://<host>.<tailnet>.ts.net`
 3. `.\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"` (interactive; note the client secret)
-4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"` (add `-EnableGpt -GptAutoStart` for Codex)
+4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"` (add `-EnableGpt` to also use Codex; Codex jobs then wait for
+   your approval with `job_admin.py`)
 5. Add a custom connector in Gemini with `https://<host>.<tailnet>.ts.net/mcp`, then `.\setup-public.ps1 -SetRedirect "<uri>"`
 6. Restart the server (stop it and run step 4 again), then connect again in Gemini
+
+> [!WARNING]
+> **`-GptAutoStart` is a separate opt-in, not part of the quick start.** It makes Codex jobs start without your local
+> approval (it requires `-EnableGpt`). Codex's sandbox can **read files outside the workspace**, so anyone holding a
+> token could then have GPT read other files your Windows user can read — credentials and the bridge's own
+> `.private\` folder included — and return them in the report. Read [SECURITY.md](SECURITY.md) before adding it.
 
 ## MCP tools (direct-edit mode, 12 tools)
 

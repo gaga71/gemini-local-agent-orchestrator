@@ -38,7 +38,7 @@ flowchart LR
 1. **Gemini からローカルのコーディングエージェントを統括** — Claude Code（または Codex CLI）に編集・調査ジョブを
    投入し、レポートと unified diff を受け取れます。
 2. **追加承認なしで並行実行** — 編集 1 件 ＋ 調査 2 件 ＋ アクション 1 件まで同時に、自動で開始します
-   （Codex のジョブは `-GptAutoStart` 指定時のみ自動開始。未指定ならローカルでの承認待ちになります）。
+   （Codex のジョブは既定でローカルでの承認待ちです。`-GptAutoStart` については下の警告を参照）。
 3. **作業の連鎖と継続** — `continue_from` で同じエンジンならセッションを再開し、別エンジンなら引き継ぎ（handoff）
    ます。未完了のジョブを指定すると予約実行になり、親ジョブの成功後に自動で開始します。
 4. **自分のツールを呼び出す** — `action_admin.py` で登録したコマンドや `127.0.0.1` の HTTP API（例：`count_lines`、
@@ -62,9 +62,17 @@ flowchart LR
 1. `python -m venv .venv` と `.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt`
 2. `tailscale funnel --bg 8766` を実行し、`https://<host>.<tailnet>.ts.net` を控える
 3. `.\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"`（対話入力。クライアントシークレットを控える）
-4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"`（Codex を使うなら `-EnableGpt -GptAutoStart` を追加）
+4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"`（Codex も使うなら `-EnableGpt` を追加。Codex のジョブは
+   `job_admin.py` での承認待ちになります）
 5. Gemini に `https://<host>.<tailnet>.ts.net/mcp` でカスタム連携を追加し、`.\setup-public.ps1 -SetRedirect "<uri>"`
 6. サーバーを再起動し（停止してから手順 4 をもう一度実行）、Gemini で再度接続する
+
+> [!WARNING]
+> **`-GptAutoStart` はクイックスタートには含めない、別途の任意設定です。** 指定すると Codex のジョブがローカルでの
+> 承認なしで開始します（`-EnableGpt` が必須）。Codex のサンドボックスは**作業フォルダ外のファイルも読める**ため、
+> トークンを持つ者が、あなたの Windows ユーザーが読める他のファイル（認証情報や、ブリッジ自身の `.private\`
+> フォルダを含む）を GPT に読ませ、レポートで返させることができるようになります。追加する前に
+> [SECURITY.md](SECURITY.md) を読んでください。
 
 ## MCP ツール（直接編集モード、計 12 ツール）
 

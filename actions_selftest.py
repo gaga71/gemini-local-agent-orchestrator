@@ -273,6 +273,37 @@ def check_expansion(tmp: Path) -> None:
           and refused(defn=none_def, text="x", workspace=ws)
           and actions.check_run_inputs(none_def or {}, text="", has_input=False) is None)
 
+    # --- 置換した値で引数をオプションにできない (例: rg の --pre=x.bat)。allow_leading_dash: true のときだけ許可 ---
+    dash_argv = [PY, "-I", "tool.py", "{text}", "{text}.txt", "--pattern={text}"]
+    dash_def, problem = actions.validate_action("dash_tool", {"type": "cli", "description": "d", "argv": dash_argv})
+    allow_def, allow_problem = actions.validate_action("dash_ok", {"type": "cli", "description": "d", "argv": dash_argv,
+                                                                   "allow_leading_dash": True})
+    if dash_def is None or allow_def is None:
+        check("leading-dash test definitions are valid", False, (problem, allow_problem))
+    else:
+        try:
+            actions.build_invocation(dash_def, text="--pre=x.bat", workspace=ws)
+            message = ""
+        except actions.ActionError as exc:
+            message = str(exc)
+        leading = ["-x", "/c calc", "  --pre=x.bat", "–Command x", "—x", "―x"]
+        check("cli: text '--pre=x.bat' for an argv item that is a bare {text} -> ActionError (names "
+              "allow_leading_dash); so are '-x', '/c ...', leading spaces + '--', and the dashes PowerShell accepts",
+              dash_def["allow_leading_dash"] is False and "allow_leading_dash" in message and "{text}" in message
+              and all(refused(defn=dash_def, text=t, workspace=ws) for t in leading), message)
+        argv, _, _, _ = actions.build_invocation(dash_def, text="pre-x/y -z", workspace=ws)
+        allowed, _, _, _ = actions.build_invocation(allow_def, text="--pre=x.bat", workspace=ws)
+        check("cli: a value with '-' / '/' only inside is passed as is; the operator's own option form "
+              "(--pattern={text}) is not checked; with \"allow_leading_dash\": true the leading '--' is passed "
+              "through unchanged",
+              argv == [PY, "-I", "tool.py", "pre-x/y -z", "pre-x/y -z.txt", "--pattern=pre-x/y -z"]
+              and allowed == [PY, "-I", "tool.py", "--pre=x.bat", "--pre=x.bat.txt", "--pattern=--pre=x.bat"]
+              and allow_def["allow_leading_dash"] is True, (argv, allowed))
+    check("allow_leading_dash must be a boolean on cli actions and is unknown on http actions",
+          actions.validate_action("d1", {"type": "cli", "description": "d", "argv": dash_argv,
+                                         "allow_leading_dash": "yes"})[0] is None
+          and actions.validate_action("d2", {**HTTP_DEF, "allow_leading_dash": True})[0] is None)
+
     hdef, problem = actions.validate_action("hexp", {
         "type": "http", "description": "d", "url": "http://127.0.0.1:9/x/{text}?o={output}",
         "body": {"t": "{text}", "list": ["{input}", 1, True], "raw": "{literal}"}, "headers": {"X-Mode": "fixed"},
@@ -487,6 +518,14 @@ def check_jobs(tmp: Path, fake: Path, server: _Server, managers: List[jobs.JobMa
           (payload, info.get("state"), info.get("reason"), info.get("output")))
     check("cli action: job_get report contains the action's stdout", f"wrote {jid}.txt" in report_text(info),
           report_text(info))
+
+    before_ids = jobs.list_job_ids(m.root)
+    _, dash_payload, dash_error = run_action(m, {"name": "gen_text", "text": "--pre=x.bat"})
+    check("action_run with text '--pre=x.bat' for a bare {text} argument -> invalid_input at once (mentions "
+          "allow_leading_dash), no job created",
+          dash_error and dash_payload.get("error") == "invalid_input"
+          and "allow_leading_dash" in str(dash_payload.get("message")) and "job_id" not in dash_payload
+          and jobs.list_job_ids(m.root) == before_ids, dash_payload)
 
     jid, _, _ = run_action(m, {"name": "no_output"})
     info = wait_for(m, jid)

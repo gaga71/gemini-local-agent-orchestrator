@@ -47,10 +47,13 @@ secret **and** your password. Such a party can, without further confirmation on 
 - Cancel jobs, and consume your Claude / ChatGPT plan quota.
 
 A token holder **cannot**: change the workspace root, register or change actions, change worker flags, tools,
-sandbox or bind address, or obtain the client secret or password from the server. `.private\` cannot be read
-through the direct MCP file tools (`workspace_*`) or through Claude Code workers. Codex workers are different:
-their sandbox can read outside the workspace, so with `-GptAutoStart` files such as those in `.private\` can also
-be read (see section 5).
+sandbox or bind address, or obtain the client secret or password from the server. `.private\` lies outside the
+workspace, so the MCP file tools (`workspace_*`) cannot reach it. Claude Code workers are kept away from it only by
+Claude Code's own tool restrictions (`--restricted --safe-mode`, tools fixed to `Read,Edit,Write` / `Read`, the
+workspace as `cwd`) and the fixed preamble — **not by an OS sandbox**: Claude Code runs as your Windows user, so if
+those restrictions were bypassed (a Claude Code bug, or an instruction that gets past them) it could read `.private\`
+like any other file your user can read. Codex workers are different: their sandbox can read outside the workspace by
+design, so with `-GptAutoStart` files such as those in `.private\` can also be read (see section 5).
 
 ## 4. Protections in place
 
@@ -61,13 +64,16 @@ be read (see section 5).
   or in logs.
 - **Workspace boundary:** local absolute folder only; relative paths checked component by component; links and
   junctions never followed; `.git`, `.env*`, `.ssh`, `.aws`, key files (`.pem`, `.key`, `.pfx`, `.p12`), credential
-  files and the bridge's own folders hidden from the tools and from snapshots / diffs.
+  files and the bridge's own folders hidden from the tools and from snapshots / diffs (changes to them during an edit
+  job are still detected — see post-run checks).
 - **Claude Code:** `--restricted --safe-mode --strict-mcp-config`, tools fixed to `Read,Edit,Write` (edit) or `Read`
   (research), no permission prompts, workspace as `cwd`, instruction passed on stdin behind a fixed preamble.
 - **Codex:** user config and rules ignored; `workspace-write` sandbox without network for edits; `read-only` sandbox
   for research; approval required unless you choose `-GptAutoStart`.
 - **Actions:** only operator-registered entries; MCP sees name / description / inputs only; no shell; HTTP limited to
-  `127.0.0.1` / `localhost` (redirects elsewhere refused); `.bat`/`.cmd` reject cmd.exe metacharacters in inputs.
+  `127.0.0.1` / `localhost` (redirects elsewhere refused); `.bat`/`.cmd` reject cmd.exe metacharacters in inputs; a
+  `text` / input value that would turn a command-line argument into an option (it starts with `-` or `/`, e.g.
+  `--pre=x.bat`) is refused unless the operator set `"allow_leading_dash": true` on that action.
 - **Process control:** every worker and action runs in a Windows Job Object (killed with its children on cancel,
   timeout, output overflow or server exit); the worker executable's hash is re-checked before each launch.
 - **Environment variables:** Claude Code / Codex workers get only a minimal allow-list (system paths, profile
@@ -75,14 +81,28 @@ be read (see section 5).
   inherit your user environment **except** `MCP_*` and secret-looking names (any name containing `API_KEY`,
   `SECRET`, `TOKEN` or `PASSWORD`, e.g. `*_API_KEY` / `*_SECRET` / `*_TOKEN` / `*_PASSWORD`, case-insensitive);
   variables you set explicitly in the action's `env` are passed as written.
-- **Post-run checks:** a job fails if the snapshot was modified, files were written outside its work area, or the
-  tree became unsafe; a diff against the pre-run snapshot is always produced for edits.
+- **Post-run checks:** an edit job fails if its snapshot was modified, unexpected files appeared in its own job
+  folder under `.jobs\`, anything under the excluded names (`.git`, `.claude`, `.codex`, `.venv`, `venv`,
+  `node_modules`, `.env*`, key files, …) was added, changed or deleted (`excluded_paths_modified` — compared by name,
+  size and modification time; contents are never read and `job_get` shows only the code), or a link / junction
+  appeared in the workspace that was not there before the run (`unsafe_work_tree`). A diff against the pre-run
+  snapshot is always produced for edits. These checks look only at the workspace and the job folder — see section 5.
 
 ## 5. Honest limits
 
 - **This is not an OS sandbox.** Claude Code's confinement to the workspace relies on Claude Code's own tool
-  restrictions and on the post-run checks. The bridge detects problems after the fact; it does not prevent them at
-  the kernel level. Workers run as your Windows user with your permissions.
+  restrictions (`--restricted --safe-mode` and the fixed tool list) and on the post-run checks. The bridge detects
+  some problems after the fact; it does not prevent them at the kernel level. Workers run as your Windows user with
+  your permissions.
+- **Direct-edit mode does not detect writes outside the workspace folder.** The post-run checks compare the workspace
+  (and the job's own folder) only. If a worker wrote to another folder your user can write to — your profile,
+  another project, a startup folder — the bridge would not notice; only the worker's own restrictions (Claude Code's
+  tool limits, Codex's `workspace-write` sandbox) stand in the way.
+- **The excluded-name check is detection, not prevention, and is metadata-based.** It compares names, sizes and
+  modification times, so a worker that can run commands (Codex) could hide a rewrite by restoring the timestamp. It
+  also cannot tell who made a change: another program touching those folders during the run (for example an editor's
+  background `git fetch`, or a build tool writing into `node_modules`) fails the job too. The changes stay in place
+  either way — check them with git.
 - **Codex can read outside the workspace.** Its `workspace-write` / `read-only` sandboxes restrict writes and network,
   not reads. With `-GptAutoStart`, a token holder can make GPT read other files your user can read (including
   credentials and the bridge's own `.private\` folder) and return them in the report. Leave `-GptAutoStart` off if
