@@ -23,6 +23,8 @@
   (編集は同時 1 件、調査は編集と並行して同時 2 件まで)。continue_from で終了済みジョブを継続
   (同じエンジンならセッション再開、別エンジンなら引き継ぎ) し、model / effort でモデルと effort を選べる。
   未終了のジョブへの continue_from は予約実行になる。job_wait で終了を待て、job_get は既定で要約を返す。
+  変更は自動では戻さないが、job_revert で終了済みの編集ジョブの変更を手動で戻せる (後から変わったファイルがあれば
+  何も書かずに conflict。dry_run で予定だけを確認できる)。
   action_list / action_run で、運用者が actions.json に登録した外部ソフト (CLI / ローカル HTTP) を実行できる。
   model_list はモデル表 (models.json。無ければ組み込み表) のモデル ID・短縮名・既定値を返す。
 * MCP_GPT_ENABLED=1 (ジョブ有効時のみ) で job_submit に engine を加え、"gpt" なら Codex CLI (GPT) が動く
@@ -127,7 +129,7 @@ WAITRESS_THREADS = 16                  # job_wait (最大 45 秒待つ) が他�
 
 # 直接編集モードの tools/list の並び (固定)
 DIRECT_TOOL_ORDER: Tuple[str, ...] = (
-    "read_sample", "job_submit", "job_get", "job_cancel", "job_list", "job_wait",
+    "read_sample", "job_submit", "job_get", "job_cancel", "job_list", "job_wait", "job_revert",
     "workspace_list", "workspace_read", "workspace_search", "action_list", "action_run", "model_list",
 )
 
@@ -782,8 +784,9 @@ _DIRECT_INSTRUCTIONS = (
     "workspace_search read files in it (paths are relative to the workspace; sensitive names such as .git, .env "
     "and key files are hidden). job_submit sends an instruction; it starts automatically with no additional "
     "approval on the PC. mode 'edit' (default): Claude Code (Read/Edit/Write only) edits files inside the "
-    "workspace directly; changes are kept even if a job fails or is cancelled (no rollback), and job_get returns "
-    "the report and a unified diff against a snapshot taken just before the run. mode 'research': consultation, "
+    "workspace directly; changes are kept even if a job fails or is cancelled (no automatic rollback), and job_get "
+    "returns the report and a unified diff against a snapshot taken just before the run (job_revert can undo it, "
+    "see below). mode 'research': consultation, "
     "design review or investigation without changing any file (Claude Code with the Read tool only; report, no "
     f"diff). At most {jobs.MAX_EDIT_JOBS} edit job and {jobs.MAX_RESEARCH_JOBS} research jobs can be pending or "
     "running at a time (research jobs run alongside an edit job). continue_from=<job_id> continues a job: the "
@@ -806,7 +809,12 @@ _DIRECT_INSTRUCTIONS = (
     f"{jobs.WAIT_MAX_SEC}) to wait in the same call; use it for short research jobs and actions (if the job is not "
     "done in time, you get its job_id and state; then use job_wait). job_get returns a summary by default (state, report "
     "excerpt, changed files); pass detail='full' for the full report and diff. job_list lists recent jobs and the "
-    "slots in use, job_cancel stops a job (including a scheduled one). action_list shows the external tools the "
+    "slots in use, job_cancel stops a job (including a scheduled one). job_revert undoes a finished edit job by "
+    "hand: each file still as the job left it is put back from that job's snapshot (files it added are deleted); if "
+    "any of them changed afterwards (by a later job or by hand) nothing is written and it returns 'conflict' "
+    "(revert the later jobs first, newest first); dry_run=true only previews. It never touches excluded names such "
+    "as .git / .env*, cannot revert research / action jobs or jobs that recorded no result state, and refuses "
+    "(busy) while an edit or action job is pending or running. action_list shows the external tools the "
     "operator registered on the PC (command-line programs, local HTTP services, or one fixed tool of a local stdio "
     "MCP server) and the inputs each takes; "
     "action_run runs one as a job with text and/or input_path (a file in the workspace) and saves the result to "
@@ -1151,7 +1159,8 @@ def _login_page(error: Optional[str] = None, status: int = 200) -> Response:
         operations = (
             "read_sample、作業フォルダ内のファイルの一覧・読み取り・検索、ジョブの提出・状態確認・一覧・取消"
             "（ジョブはPC側での追加承認なしに自動で開始します。編集モード（edit）は作業フォルダ内のファイルを"
-            "直接変更し、取消・失敗しても変更は元に戻りません。調査モード（research）は相談・設計・調査用で、"
+            "直接変更し、取消・失敗しても変更は自動では元に戻りません（終了した編集ジョブの変更は job_revert で"
+            "手動で戻せます。後から変わったファイルがあれば何も書きません）。調査モード（research）は相談・設計・調査用で、"
             f"ファイルを変更しません。編集は同時{jobs.MAX_EDIT_JOBS}件、調査は編集と並行して同時"
             f"{jobs.MAX_RESEARCH_JOBS}件まで。ジョブの続き（continue_from）や、モデル・effort・制限時間"
             f"（timeout_min、最大{jobs.TIMEOUT_MIN_MAX}分）の指定もできます。終了していないジョブの続きは予約実行"
@@ -1489,7 +1498,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     job_details: List[str] = []
     if config.workspace_root is not None:
         jobs_line = (f"ENABLED, DIRECT EDIT of {config.workspace_root} (Claude Code {claude_version}; "
-                     "starts without PC-side approval; changes are not rolled back)")
+                     "starts without PC-side approval; changes are not rolled back automatically - "
+                     "job_revert undoes a finished edit job on request)")
         if models_problem:
             models_line = (f"  models   : built-in table ({models_path.name} {models_problem}; fix it - it is "
                            "re-read on every job_submit / model_list)")

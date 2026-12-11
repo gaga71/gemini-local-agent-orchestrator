@@ -16,8 +16,9 @@
                 _search, and jobs start WITHOUT local approval in <folder>. The folder must already exist.
                 Example: -WorkspaceRoot C:\workspace
                 job_submit then also takes:
-                  mode          "edit" (default): edits files in <folder> directly (no rollback; a diff
-                                against a snapshot is reported). "research": consultation / design /
+                  mode          "edit" (default): edits files in <folder> directly (no automatic rollback;
+                                a diff against a snapshot is reported, and job_revert undoes a finished
+                                edit job on request). "research": consultation / design /
                                 investigation without changing files (Claude Code: Read tool only;
                                 no snapshot or diff). Slots: 1 edit job + 2 research jobs at a time.
                   continue_from a finished job_id. Same engine: resumes that job's session.

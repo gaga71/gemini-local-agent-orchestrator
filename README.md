@@ -75,12 +75,13 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 > token could then have GPT read other files your Windows user can read — credentials and the bridge's own
 > `.private\` folder included — and return them in the report. Read [SECURITY.md](SECURITY.md) before adding it.
 
-## MCP tools (direct-edit mode, 12 tools)
+## MCP tools (direct-edit mode, 13 tools)
 
 | Tool | Description |
 | --- | --- |
 | `job_submit` | Submit an `edit` or `research` job (`engine`, `model`, `effort`, `continue_from`, `timeout_min`, `wait_sec` optional; `model` takes an id or an alias such as `opus` / `sol`; `wait_sec` 0–45 waits in the same call) |
 | `job_wait` | Wait up to 45 s for 1–5 jobs to finish; returns their summaries |
+| `job_revert` | Manually undo a finished edit job's file changes (`dry_run` optional); refuses with `conflict` and writes nothing if a file changed afterwards |
 | `job_get` | Get a job's state and result (`detail="summary"` by default, `"full"` for full report and diff) |
 | `job_list` | List recent jobs and the edit / research / action slots in use |
 | `job_cancel` | Cancel a pending / scheduled job or stop a running one (whole process tree) |
@@ -100,6 +101,13 @@ Claude Code CLI reports a different model than requested, the job still succeeds
 `wait_sec` (0–45 s, default 0) on `job_submit` / `action_run` waits for the job in the same call: if it finishes in
 time you get the `job_get` summary plus `waited_sec`, otherwise the `job_id` and current state (then use `job_wait`).
 Jobs waiting for approval or scheduled after another job return at once. Best for short research jobs and actions.
+
+Edits are **not rolled back automatically** (not even on failure or cancel), but `job_revert(job_id, dry_run?)` undoes a
+finished edit job on request: every file the job added, changed or deleted is put back from the pre-run snapshot if it
+is still exactly as the job left it. If any of those files changed afterwards (a later job or a manual edit), nothing is
+written and `conflict` names the later jobs to revert first, newest first; there is no force option. It never touches
+excluded names (`.git`, `.env*`, …) or `outputs\`, refuses while an edit / action job is pending or running, and cannot
+revert research / action jobs or jobs that recorded no post-run state. Keep the workspace under git anyway.
 
 Actions (`actions.json`) are `cli`, `http` (127.0.0.1 / localhost only) or `mcp`. An `mcp` action is **one fixed tool
 of one local stdio MCP server** (`action_admin.py add-mcp`): each run starts the server, calls `initialize` →

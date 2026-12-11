@@ -15,7 +15,8 @@ job_get で返す。
 
 直接編集モード (JobManager(workspace_root=...)、MCP_WORKSPACE_ROOT 設定時): 承認なしで自動開始し、
 ローカル設定の作業フォルダを cwd としてワーカーが直接編集する。実行直前に作業フォルダのスナップショットを
-.jobs/<id>/base に取り (比較専用)、実行後に同じ除外規則で差分を作る。取消しても変更は戻さない。
+.jobs/<id>/base に取り (比較専用)、実行後に同じ除外規則で差分を作る。取消しても変更は自動では戻さない
+(終了後に job_revert で手動で戻せる。下記)。
 除外名 (.git・.claude・.codex・.venv・node_modules・.env* など) は差分に出ない代わりに、実行前後でメタデータの
 指紋 (workspace.fingerprint_excluded。中身は読まない) を比べ、追加・変更・削除があれば excluded_paths_modified で
 失敗にする。実行前に無かったリンク・ジャンクションが増えていれば unsafe_work_tree で失敗にする。どちらも事後の
@@ -65,6 +66,16 @@ label (直接編集モード): job_submit / action_run は任意の label (案�
 after の親ジョブの label を引き継ぐ。job_list(label=...) は大文字小文字を区別せず (casefold) 絞り込んでから limit を
 適用し、job_wait(label=...) はその時点で未終了の該当ジョブ (最大 WAIT_LABEL_MAX_JOBS 件) を待つ。label は検索用の
 タグにすぎず、認可や分離の境界ではない (どの label のジョブも同じように見え、操作できる)。
+
+手動ロールバック (直接編集モード): 変更は自動では戻さないが、job_revert(job_id, dry_run) で終了済みの編集ジョブの
+変更を戻せる。編集ジョブは終了時に、変更・追加・削除したすべてのパスの実行後の SHA-256 (削除は None) を job.json の
+post_hashes に記録する。job_revert は base の検証 (base_manifest と一致) の後、パスごとに現在・実行後・base を比べる:
+現在 == 実行後なら戻す (追加ファイルは削除、変更・削除されたファイルは base から一時ファイル + os.replace で復元)、
+現在 == base なら何もしない (unchanged)、それ以外は衝突 (conflict)。衝突が 1 件でもあれば何も書かない (後続の編集ジョブが
+同じパスを変えていれば、その job_id を添えて新しい順に戻すよう案内する)。途中で失敗したら partial で止め、再実行で
+残りだけを進める。全件成功して初めて reverted_at を記録する (二重の revert は not_revertable)。編集・action ジョブが
+pending / running の間は busy、revert の間は編集・action の提出も busy にする (ファイル I/O 中は self._lock を持たない)。
+除外名・outputs/・フォルダそのものは扱わず、post_hashes の無いジョブ (調査・action・未実行・旧ジョブ) は対象外。
 
 ワーカー CLI の場所: 環境変数 MCP_CLAUDE_PATH / MCP_CODEX_PATH (絶対パス) があればそれを使い、無ければ既定の
 インストール先、それも無ければ PATH 上の claude / codex を使う。バージョンが動作確認済みの版
@@ -144,8 +155,12 @@ ACTION_STDOUT_TAIL_CHARS = 4000   # action ジョブのレポートに入れる 
 ACTION_STDERR_TAIL_CHARS = 2000   # 同じく stderr の末尾
 OUTPUTS_DIR = "outputs"           # action の出力先 (作業フォルダ直下)。編集ジョブのスナップショット・差分から除く
 WORKSPACE_EXCLUDE_TOP = frozenset({OUTPUTS_DIR})
+REVERT_LIST_MAX = 100             # job_revert の応答に並べるパスの上限 (restored / deleted / conflicts などそれぞれ)
+REVERT_LATER_JOBS_MAX = 10        # job_revert の衝突時に案内する後続の編集ジョブの上限
+REVERT_LATER_PATHS = 10           # 同じく後続ジョブ 1 件ごとに示す重なったパスの上限
 
 JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # CLI のセッション ID (Claude の session_id / Codex の thread_id)。argv に入れる前に必ずこの形式か確認する。
 SESSION_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 # job_submit の model: 英数字・- . _ だけの 1〜64 文字。先頭は英数字に限る ("-" 始まりは CLI のオプションと紛れるため)
@@ -1516,7 +1531,40 @@ JOB_WAIT_TOOL: Dict[str, Any] = {
     },
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 }
-# model_list (直接編集モードのみ。job_tools(True) が job_wait の後ろに加える)
+# job_revert (直接編集モードのみ。job_tools(True) が job_wait の後ろに加える)
+JOB_REVERT_TOOL: Dict[str, Any] = {
+    "name": "job_revert",
+    "title": "Revert edit job",
+    "description": (
+        "Undo the file changes of a finished edit job in the workspace (a manual rollback: nothing is rolled back "
+        "automatically). For every file the job added, changed or deleted, the current file is compared with the "
+        "job's result and with the snapshot taken just before the run: still as the job left it -> put back (files "
+        "the job added are deleted, changed or deleted files are restored from the snapshot); already back to the "
+        "original -> left alone (unchanged); anything else -> conflict. If there is any conflict nothing is written: "
+        "error 'conflict' lists the files and the later edit jobs that changed them (revert those first, newest "
+        "first). dry_run=true only reports what would be restored / deleted and the conflicts, writing nothing. "
+        "Refused (busy) while an edit or action job is pending or running; while a revert runs, new edit / action "
+        "jobs are refused too. If it stops part way (error 'partial'), call it again to finish the rest. Excluded "
+        "names (.git, .env*, node_modules, key files, ...), outputs/ and folders themselves are never touched (empty "
+        "folders the job created stay). Research and action jobs, jobs that never ran and jobs that recorded no "
+        "result state cannot be reverted (not_revertable); a job can be reverted only once."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$",
+                       "description": "job_id of the finished edit job to revert."},
+            "dry_run": {"type": "boolean", "default": False,
+                        "description": ("true: only report what would be restored / deleted and any conflicts; "
+                                        "nothing is written. Default false.")},
+        },
+        "required": ["job_id"],
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False,
+                    "openWorldHint": False},
+}
+# model_list (直接編集モードのみ。job_tools(True) が job_revert の後ろに加える)
 MODEL_LIST_TOOL: Dict[str, Any] = {
     "name": "model_list",
     "title": "List worker models",
@@ -1529,9 +1577,9 @@ MODEL_LIST_TOOL: Dict[str, Any] = {
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 }
-# JobManager.call_tool が受け付けるジョブ系ツール名 (job_wait / model_list は直接編集モードのときだけ有効)。
-# action_list / action_run (actions.ACTION_TOOL_NAMES) は JobManager.call_action_tool が受け付ける。
-ALL_JOB_TOOL_NAMES = frozenset(JOB_TOOL_NAMES | {"job_wait", "model_list"})
+# JobManager.call_tool が受け付けるジョブ系ツール名 (job_wait / job_revert / model_list は直接編集モードのときだけ
+# 有効)。action_list / action_run (actions.ACTION_TOOL_NAMES) は JobManager.call_action_tool が受け付ける。
+ALL_JOB_TOOL_NAMES = frozenset(JOB_TOOL_NAMES | {"job_wait", "job_revert", "model_list"})
 # ツールごとの (必須, 任意) 引数。job_submit の engine / mode / continue_from は設定に応じて JobManager が加える。
 _TOOL_ARGS: Dict[str, Tuple[frozenset, frozenset]] = {
     tool["name"]: (frozenset(tool["inputSchema"].get("required", ())),
@@ -1611,8 +1659,9 @@ def describe_defaults(gpt: bool = False, table: Optional[Mapping[str, Mapping[st
 def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
               table: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[Dict[str, Any]]:
     """tools/list 用。直接編集モードでは説明文を差し替えて job_submit に mode / continue_from / model / effort を
-    加え、job_wait と model_list を加える。GPT 有効時は engine を加える。ダミーモードで GPT なしなら JOB_TOOLS
-    そのもの (従来どおり)。table (モデル表) は説明文の既定値に使う (省略時は組み込み表)。"""
+    加え、job_wait・job_revert・model_list を加える。GPT 有効時は engine を加える。
+    ダミーモードで GPT なしなら JOB_TOOLS そのもの (従来どおり)。table (モデル表) は説明文の既定値に使う
+    (省略時は組み込み表)。"""
     if not direct and not gpt:
         return JOB_TOOLS
     tools = copy.deepcopy(JOB_TOOLS)
@@ -1624,7 +1673,8 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
             "Submit an instruction (1-8000 characters) for the workspace folder on the bridge host. It starts "
             "automatically with no additional approval on the PC. mode 'edit' (default): Claude Code "
             "(Read/Edit/Write only) edits the files inside the workspace directly. Changes are kept even if the job "
-            "fails or is cancelled (no rollback). job_get returns the report and a unified diff against a snapshot "
+            "fails or is cancelled (no automatic rollback; job_revert can undo a finished edit job). job_get returns "
+            "the report and a unified diff against a snapshot "
             "taken just before the run. mode 'research': consultation, design review or investigation without "
             "changing any file (Claude Code with the Read tool only; no snapshot or diff). At most "
             f"{MAX_EDIT_JOBS} edit job and {MAX_RESEARCH_JOBS} research jobs can be pending or running at a time "
@@ -1667,7 +1717,8 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
             "description": "'summary' (default): short result without the diff. 'full': everything, including the diff.",
         }
         cancel["description"] = ("Cancel a pending job, or stop a running job (its worker process tree is "
-                                 "terminated). Changes already made in the workspace are kept (no rollback).")
+                                 "terminated). Changes already made in the workspace are kept (no automatic "
+                                 "rollback; job_revert can undo them once the job has finished).")
         listing["description"] += (" label (optional) lists only the jobs with that label (case-insensitive; "
                                    "applied before limit); slots still count every job.")
         listing["inputSchema"]["properties"]["label"] = {
@@ -1749,6 +1800,7 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
         props["wait_sec"] = copy.deepcopy(WAIT_SEC_PROPERTY)
         props["label"] = copy.deepcopy(LABEL_PROPERTY)
         tools.append(copy.deepcopy(JOB_WAIT_TOOL))
+        tools.append(copy.deepcopy(JOB_REVERT_TOOL))
         tools.append(copy.deepcopy(MODEL_LIST_TOOL))
     return tools
 
@@ -1833,6 +1885,238 @@ def _same_session(a: Any, b: Any) -> bool:
     return a is not None and b is not None and a.lower() == b.lower()
 
 
+# ---------------------------------------------------------------------------
+# job_revert の補助 (作業フォルダ内のファイルの現在の状態と、1 件ずつの書き戻し)
+# ---------------------------------------------------------------------------
+
+# 現在の状態のうち、ファイルの SHA-256 / None (無い) 以外のもの。どれも実行後・base のハッシュとは一致しないので衝突になる
+_REVERT_LINK = "<link>"              # パスの途中または末尾がリンク・ジャンクション等
+_REVERT_NOT_FILE = "<not_a_file>"    # フォルダ・ハードリンク・通常ファイル以外、または途中の成分がフォルダでない
+_REVERT_LARGE = "<too_large>"        # スナップショットの上限より大きい (実行後・base のどちらとも一致しえない)
+_REVERT_UNREADABLE = "<unreadable>"  # 読めない (ロック中・アクセス拒否など)
+# 衝突の理由コード (conflicts[].reason)
+_REVERT_REASONS = {_REVERT_LINK: "link", _REVERT_NOT_FILE: "not_a_file", _REVERT_LARGE: "changed_after_job",
+                   _REVERT_UNREADABLE: "unreadable"}
+
+
+def _revert_hashes(rec: Mapping[str, Any]) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, Optional[str]]]]:
+    """job.json の base_manifest ({パス: {"sha256", ...}}) と post_hashes ({パス: SHA-256 または None}) を検査して
+    (base のハッシュ表, 実行後のハッシュ表) を返す。形式が違えばそれぞれ None。"""
+    base: Optional[Dict[str, str]] = None
+    manifest = rec.get("base_manifest")
+    if isinstance(manifest, dict):
+        base = {}
+        for rel, entry in manifest.items():
+            sha = entry.get("sha256") if isinstance(entry, dict) else None
+            if not isinstance(rel, str) or not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+                base = None
+                break
+            base[rel] = sha
+    post: Optional[Dict[str, Optional[str]]] = None
+    hashes = rec.get("post_hashes")
+    if isinstance(hashes, dict):
+        post = {}
+        for rel, sha in hashes.items():
+            if not isinstance(rel, str) or not (sha is None or (isinstance(sha, str) and SHA256_RE.fullmatch(sha))):
+                post = None
+                break
+            post[rel] = sha
+    return base, post
+
+
+def _revert_parts(rel: str) -> Optional[List[str]]:
+    """post_hashes のパス ("/" 区切りの実名) を成分に分ける。workspace.resolve と同じ規則 (. / ..・使えない文字・
+    予約デバイス名・除外名は不可) に合わないもの、作業フォルダ直下の outputs/ (WORKSPACE_EXCLUDE_TOP) の下は None
+    (扱わない)。"""
+    parts = rel.split("/")
+    if not rel or "\\" in rel or any(not part for part in parts):
+        return None
+    try:
+        checked = workspace._split(rel)
+    except workspace.WorkspaceError:
+        return None
+    if checked != parts or parts[0].casefold() in WORKSPACE_EXCLUDE_TOP:
+        return None
+    return parts
+
+
+def _dir_names(directory: Path, cache: Optional[Dict[str, Optional[frozenset]]]) -> Optional[frozenset]:
+    """フォルダの中の実名の一覧 (無い・フォルダでなければ None)。cache を渡すと一覧を使い回す (計画用)。"""
+    key = str(directory)
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        with os.scandir(directory) as it:
+            names: Optional[frozenset] = frozenset(entry.name for entry in it)
+    except (FileNotFoundError, NotADirectoryError):
+        names = None
+    if cache is not None:
+        cache[key] = names
+    return names
+
+
+def _plain_file_sha256(path: Path, st: os.stat_result) -> str:
+    """lstat で確かめたものと同じ通常ファイル (ハードリンクでない) を開いてハッシュする。開いた後に違えば _REVERT_NOT_FILE。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        fst = os.fstat(f.fileno())
+        if (fst.st_ino, fst.st_dev) != (st.st_ino, st.st_dev) or fst.st_nlink > 1 or not stat.S_ISREG(fst.st_mode):
+            return _REVERT_NOT_FILE
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _entry_state(path: Path) -> Optional[str]:
+    """path (呼び出し側で実名を確かめたエントリ) の状態: 通常ファイルなら SHA-256、無ければ None、それ以外は目印。"""
+    try:
+        st = os.lstat(path)
+        if _is_link_like(st):
+            return _REVERT_LINK
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return _REVERT_NOT_FILE
+        if st.st_size > workspace.SNAPSHOT_MAX_BYTES:
+            return _REVERT_LARGE
+        return _plain_file_sha256(path, st)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _REVERT_UNREADABLE
+
+
+def _revert_state(root: Path, parts: Sequence[str],
+                  cache: Optional[Dict[str, Optional[frozenset]]] = None) -> Optional[str]:
+    """作業フォルダ内の parts (実名) の現在の状態 (_entry_state と同じ値)。名前は 1 階層ずつ大文字小文字まで一致する
+    エントリだけを同じものとみなす (大文字小文字だけ違う名前は別のパスとして扱う。job の前後の差分と同じ見方)。
+    途中の成分がリンクなら _REVERT_LINK、フォルダでなければ _REVERT_NOT_FILE、無ければ None。"""
+    current = Path(root)
+    try:
+        for part in parts[:-1]:
+            names = _dir_names(current, cache)
+            if names is None or part not in names:
+                return None
+            current = current / part
+            st = os.lstat(current)
+            if _is_link_like(st):
+                return _REVERT_LINK
+            if not stat.S_ISDIR(st.st_mode):
+                return _REVERT_NOT_FILE
+        names = _dir_names(current, cache)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _REVERT_UNREADABLE
+    if names is None or parts[-1] not in names:
+        return None
+    return _entry_state(current / parts[-1])
+
+
+def _revert_delete(root: Path, parts: Sequence[str], expected: Optional[str]) -> Optional[str]:
+    """job が追加したファイルを消す。直前に状態が expected (実行後のハッシュ) のままか確かめる。
+    成功なら None、失敗なら理由コード。"""
+    now = _revert_state(root, parts)
+    if now != expected:
+        return "unsafe_path" if now == _REVERT_LINK else "changed_during_revert"
+    target = Path(root).joinpath(*parts)
+    try:
+        try:
+            os.unlink(target)
+        except PermissionError:
+            os.chmod(target, stat.S_IWRITE)  # 読み取り専用属性を外して再試行する
+            os.unlink(target)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        _log(f"job_revert: could not delete {escape_for_terminal('/'.join(parts))}: {type(exc).__name__}")
+        return "write_failed"
+    return None
+
+
+def _revert_restore(root: Path, base_dir: Path, parts: Sequence[str], expected: Optional[str],
+                    base_sha: str) -> Optional[str]:
+    """変更・削除されたファイルを base (スナップショット) から復元する。途中のフォルダは 1 階層ずつ実在のエントリと
+    照合し (無ければ作る。大文字小文字だけ違う既存のフォルダはそのまま使う)、リンク・除外名は拒否する。base の写しを
+    同じフォルダの一時ファイルに書いてハッシュを確かめ、直前に復元先の状態が expected (実行後のハッシュ。削除なら
+    None) のままか確かめてから os.replace で置き換える。成功なら None、失敗なら理由コード。"""
+    current = Path(root)
+    exact = True  # 途中のフォルダがすべて同じ実名で見つかったか (違えば復元先は無いはず: expected は None)
+    try:
+        for part in parts[:-1]:
+            names = _dir_names(current, None)
+            if names is None:
+                return "changed_during_revert"
+            name = part if part in names else next(
+                (n for n in sorted(names) if n.casefold() == part.casefold()), None)
+            if name is None:
+                os.mkdir(current / part)
+                name = part
+            if name != part:
+                exact = False
+            if workspace.is_excluded(name):
+                return "unsafe_path"
+            current = current / name
+            st = os.lstat(current)
+            if _is_link_like(st):
+                return "unsafe_path"
+            if not stat.S_ISDIR(st.st_mode):
+                return "changed_during_revert"
+    except OSError as exc:
+        _log(f"job_revert: could not prepare the folder of {escape_for_terminal('/'.join(parts))}: "
+             f"{type(exc).__name__}")
+        return "write_failed"
+    final = parts[-1]
+    source = Path(base_dir).joinpath(*parts)
+    tmp = current / f".{final}.{uuid.uuid4().hex[:12]}.revert.tmp"
+    digest = hashlib.sha256()
+    try:
+        st = os.lstat(source)
+        if _is_link_like(st) or not stat.S_ISREG(st.st_mode):
+            return "base_modified"
+        with open(source, "rb") as fin, open(tmp, "xb") as fout:
+            for chunk in iter(lambda: fin.read(1024 * 1024), b""):
+                digest.update(chunk)
+                fout.write(chunk)
+            fout.flush()
+            os.fsync(fout.fileno())
+    except OSError as exc:
+        with suppress(OSError):
+            os.unlink(tmp)
+        _log(f"job_revert: could not copy {escape_for_terminal('/'.join(parts))} from the snapshot: "
+             f"{type(exc).__name__}")
+        return "write_failed"
+    reason: Optional[str] = None
+    if digest.hexdigest() != base_sha:
+        reason = "base_modified"
+    else:
+        # 置き換える直前に復元先を確かめる。同じフォルダに大文字小文字だけ違う名前があれば (Windows では同じファイル)
+        # それは実行後の状態ではないので衝突として止める
+        names = _dir_names(current, None) or frozenset()
+        variants = [n for n in names if n.casefold() == final.casefold() and n != tmp.name]
+        if final in variants:
+            now = _entry_state(current / final) if exact else _REVERT_NOT_FILE
+        else:
+            now = _REVERT_NOT_FILE if variants else None
+        if now != expected:
+            reason = "unsafe_path" if now == _REVERT_LINK else "changed_during_revert"
+    if reason is None:
+        target = current / final
+        try:
+            try:
+                os.replace(tmp, target)
+            except PermissionError:
+                if not os.path.lexists(target):
+                    raise
+                os.chmod(target, stat.S_IWRITE)  # 読み取り専用属性を外して再試行する
+                os.replace(tmp, target)
+        except OSError as exc:
+            _log(f"job_revert: could not restore {escape_for_terminal('/'.join(parts))}: {type(exc).__name__}")
+            reason = "write_failed"
+    if reason is not None:
+        with suppress(OSError):
+            os.unlink(tmp)
+    return reason
+
+
 class JobManager:
     def __init__(self, launcher: Any, root: Path = JOBS_ROOT, seed_dir: Path = SEED_DIR, *,
                  approval_ttl: float = APPROVAL_TTL_SEC, run_timeout: float = RUN_TIMEOUT_SEC,
@@ -1875,6 +2159,9 @@ class JobManager:
         self._job_threads: Dict[str, threading.Thread] = {}   # 実行中ジョブのスレッド (shutdown で join する)
         self._procs: Dict[str, Any] = {}                      # 実行中ジョブの子プロセス (進捗の取得用)
         self._progress_cache: Dict[str, Tuple[int, Dict[str, Any]]] = {}  # job_id -> (stdout の長さ, progress)
+        # job_revert の実行中 (ファイル I/O の間はロックを持たないので、この印で編集・action の提出と別の revert を断る)
+        self._reverting = False
+        self._revert_job: Optional[str] = None  # revert 中のジョブ (保存上限の自動削除から外す)
         self._stop = threading.Event()
         # ランナーを次の poll_interval を待たずに起こす (提出・ジョブの終了・停止時に set する)。wait_sec で待つ
         # ジョブの開始と、予約ジョブの解放を早める
@@ -1976,11 +2263,13 @@ class JobManager:
     def tool_arguments(self, name: str) -> Optional[Tuple[frozenset, frozenset]]:
         """ツールの (必須, 任意) 引数。job_submit の任意引数は設定で決まる
         (engine は GPT 有効時、mode / continue_from / model / effort / timeout_min / wait_sec / label は直接編集
-        モードのときだけ)。job_get の detail・job_list の label と job_wait / model_list は直接編集モードのときだけ。
-        job_wait の job_ids と label はどちらか一方だけが必須 (call_tool で確かめる)。"""
+        モードのときだけ)。job_get の detail・job_list の label と job_wait / job_revert / model_list は直接編集モードの
+        ときだけ。job_wait の job_ids と label はどちらか一方だけが必須 (call_tool で確かめる)。"""
         direct = self.workspace_root is not None
         if name == "job_wait":
             return (frozenset(), frozenset({"job_ids", "label", "timeout_sec"})) if direct else None
+        if name == "job_revert":
+            return (frozenset({"job_id"}), frozenset({"dry_run"})) if direct else None
         if name == "model_list":
             return (frozenset(), frozenset()) if direct else None
         spec = _TOOL_ARGS.get(name)
@@ -2048,6 +2337,11 @@ class JobManager:
             if not isinstance(detail, str) or detail not in DETAILS:
                 raise _invalid("detail must be one of: " + ", ".join(DETAILS))
             return self.get(job_id, detail)
+        if name == "job_revert":
+            dry_run = arguments.get("dry_run", False)
+            if not isinstance(dry_run, bool):
+                raise _invalid("dry_run must be true or false")
+            return self.revert(job_id, dry_run)
         return self.cancel(job_id)
 
     def call_action_tool(self, name: str, arguments: Any) -> Dict[str, Any]:
@@ -2320,7 +2614,8 @@ class JobManager:
                 rec["cancel_requested"] = True
                 with suppress(OSError):
                     self._save(rec)
-                note = (" Changes already made in the workspace are kept (no rollback)."
+                note = (" Changes already made in the workspace are kept (no automatic rollback; job_revert can "
+                        "undo them once the job has finished)."
                         if rec.get("mode") == "direct" and _task_of(rec) == TASK_EDIT else "")
                 return _tool_result({"job_id": job_id, "state": RUNNING, "cancel_requested": True,
                                      "message": "The worker process tree is being stopped." + note + " Poll job_get."})
@@ -2497,6 +2792,244 @@ class JobManager:
             "engines": engines,
             "note": "Pass any alias or model id to job_submit(model=...). Unlisted new model IDs are also accepted.",
         })
+
+    # --- 手動ロールバック (job_revert) ----------------------------------------------------
+
+    def revert(self, job_id: Any, dry_run: Any = False) -> Dict[str, Any]:
+        """job_revert (直接編集モードのみ)。終了済みの編集ジョブの変更を、パスごとに現在・実行後 (post_hashes)・base を
+        比べて戻す (モジュールの説明を参照)。dry_run=True は予定と衝突を返すだけで何も書かない。
+        対象判定と排他の確認はロックの中で行い、base の検証と作業フォルダの読み書きは self._reverting を立てて
+        ロックの外で行う。"""
+        if self.workspace_root is None:
+            raise _invalid("job_revert is only available when the bridge edits a workspace folder")
+        if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+            raise _invalid("job_id must be 32 lowercase hex characters")
+        if not isinstance(dry_run, bool):
+            raise _invalid("dry_run must be true or false")
+        with self._lock:
+            rec = self._load(job_id)
+            if rec is None:
+                return _tool_result({"error": "not_found", "message": "No such job."}, is_error=True)
+            problem = self._revert_problem(rec)
+            if problem is not None:
+                return self._not_revertable(job_id, *problem)
+            busy = self._revert_busy()
+            if busy is not None:
+                return busy
+            self._reverting = True
+            self._revert_job = job_id
+        try:
+            return self._revert_unlocked(rec, dry_run)
+        finally:
+            with self._lock:
+                self._reverting = False
+                self._revert_job = None
+
+    def _revert_problem(self, rec: Mapping[str, Any]) -> Optional[Tuple[str, str]]:
+        """job_revert の対象にならない理由 (理由コード, 説明)。対象なら None。呼び出し側で self._lock を保持すること。"""
+        if rec.get("mode") != "direct" or _task_of(rec) != TASK_EDIT:
+            return "not_an_edit_job", ("Only edit jobs on the workspace can be reverted (research and action jobs do "
+                                       "not record file changes).")
+        if rec.get("state") not in TERMINAL:
+            return "not_finished", ("The job has not finished yet. Wait for it (job_wait) or cancel it, then call "
+                                    "job_revert.")
+        if rec.get("reverted_at") is not None:
+            return "already_reverted", f"This job was already reverted (at {iso(rec.get('reverted_at'))})."
+        base, post = _revert_hashes(rec)
+        if base is None or self._job_dir(str(rec.get("job_id"))) is None:
+            return "no_snapshot", ("The job has no snapshot of the workspace from before its run (it never started), "
+                                   "so there is nothing to revert.")
+        if post is None:
+            return "no_post_hashes", ("The job did not record the state of its files after the run (the worker never "
+                                      "ran, the job ended before its result was checked, e.g. the bridge restarted, "
+                                      "the post-run scan failed, or the job is older than job_revert), so it cannot "
+                                      "be reverted safely. Use git or the diff (job_get detail='full').")
+        return None
+
+    def _not_revertable(self, job_id: str, reason: str, message: str) -> Dict[str, Any]:
+        return _tool_result({"error": "not_revertable", "reason": reason, "job_id": job_id, "message": message},
+                            is_error=True)
+
+    def _revert_busy(self) -> Optional[Dict[str, Any]]:
+        """job_revert を始められなければ busy の応答 (別の revert の実行中、または編集・action ジョブが pending /
+        running。予約中を含む)。呼び出し側で self._lock を保持すること。"""
+        if self._reverting:
+            return _tool_result({"error": "busy",
+                                 "message": "Another job_revert is running. Retry when it has finished.",
+                                 "reverting_job_id": self._revert_job}, is_error=True)
+        holders = sorted((r for r in self._active.values() if _task_of(r) in (TASK_EDIT, TASK_ACTION)), key=_created)
+        if not holders:
+            return None
+        return _tool_result({
+            "error": "busy",
+            "message": ("An edit or action job is pending or running (scheduled ones included), so the workspace may "
+                        "still change. Wait for it to finish (job_wait) or cancel it, then call job_revert again."),
+            "active_job_id": holders[0]["job_id"], "active_state": holders[0]["state"],
+            "active_jobs": self._active_jobs(),
+        }, is_error=True)
+
+    def _revert_unlocked(self, rec: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
+        """revert() の本体。self._lock を持たずに、self._reverting を立てた状態で呼ぶ。
+        1. base を走査して base_manifest と一致するか確かめる (違えば not_revertable / base_modified)
+        2. post_hashes の各パスを 現在・実行後・base で分類する (戻す / unchanged / 衝突)
+        3. dry_run なら予定を返す。衝突が 1 件でもあれば何も書かずに conflict を返す
+        4. 追加ファイルの削除 → 変更・削除されたファイルの復元の順に 1 件ずつ行い、失敗したらそこで partial を返す
+        5. 全件成功したら reverted_at を記録する"""
+        job_id = rec["job_id"]
+        base, post = _revert_hashes(rec)
+        if base is None or post is None:  # _revert_problem で確認済み (念のため)
+            return self._not_revertable(job_id, "no_post_hashes", "The job's record is incomplete.")
+        base_dir = self.root / job_id / "base"
+        try:
+            base_now, base_skipped = workspace.scan(base_dir)
+            base_ok = base_now == rec.get("base_manifest") and not base_skipped
+        except (workspace.WorkspaceError, OSError):
+            base_ok = False
+        if not base_ok:
+            _log(f"job {job_id}: job_revert refused: the snapshot (base) differs from the recorded manifest")
+            return self._not_revertable(job_id, "base_modified", (
+                "The job's snapshot of the workspace no longer matches what was recorded before the run, so it cannot "
+                "be used to restore files. Nothing was written."))
+        try:
+            root = workspace.check_root(str(self.workspace_root))
+        except (workspace.WorkspaceError, OSError) as exc:
+            _log(f"job {job_id}: job_revert: the workspace is unavailable: {exc}")
+            return _tool_result({"error": "workspace_unavailable",
+                                 "message": "The workspace folder could not be checked on the bridge host."},
+                                is_error=True)
+
+        # 2. 分類 (現在 == 実行後 -> 戻す、現在 == base -> unchanged、それ以外 -> 衝突)
+        cache: Dict[str, Optional[frozenset]] = {}
+        restore: List[str] = []
+        delete: List[str] = []
+        unchanged: List[str] = []
+        conflicts: List[Dict[str, str]] = []
+        for rel in sorted(post):
+            after, original = post[rel], base.get(rel)
+            parts = _revert_parts(rel)
+            if parts is None:
+                conflicts.append({"path": rel, "reason": "unsafe_path"})
+                continue
+            now = _revert_state(root, parts, cache)
+            if now == after:
+                (delete if original is None else restore).append(rel)
+            elif now == original:
+                unchanged.append(rel)
+            else:
+                conflicts.append({"path": rel, "reason": _REVERT_REASONS.get(now, "changed_after_job")})
+        later = self._later_jobs(rec, [c["path"] for c in conflicts]) if conflicts else []
+        guide = ""
+        if later:
+            order = ", then ".join(item["job_id"] for item in later)
+            guide = (f" Later edit jobs changed the same files: revert them first, newest first ({order}), then call "
+                     "job_revert on this job again.")
+        elif conflicts:
+            guide = (" Put those files back by hand (for example with git) or keep them; there is no option to force "
+                     "the revert.")
+
+        # 3. dry_run / 衝突
+        if dry_run:
+            payload: Dict[str, Any] = {
+                "job_id": job_id, "dry_run": True, "revertable": not conflicts,
+                "would_restore": restore[:REVERT_LIST_MAX], "would_delete": delete[:REVERT_LIST_MAX],
+                "unchanged": unchanged[:REVERT_LIST_MAX], "conflicts": conflicts[:REVERT_LIST_MAX],
+                "counts": {"would_restore": len(restore), "would_delete": len(delete), "unchanged": len(unchanged),
+                           "conflicts": len(conflicts)},
+            }
+            if later:
+                payload["later_jobs"] = later
+            if conflicts:
+                payload["message"] = (f"Dry run, nothing was written. {len(conflicts)} file(s) changed after this job, "
+                                      "so job_revert would refuse with 'conflict'." + guide)
+            else:
+                payload["message"] = (f"Dry run, nothing was written. job_revert would restore {len(restore)} "
+                                      f"file(s) from the snapshot and delete {len(delete)} file(s) the job added; "
+                                      f"{len(unchanged)} file(s) are already back to the original.")
+            return _tool_result(payload)
+        if conflicts:
+            _log(f"job {job_id}: job_revert refused: {len(conflicts)} conflict(s)")
+            payload = {
+                "error": "conflict", "job_id": job_id,
+                "message": (f"Nothing was written: {len(conflicts)} file(s) changed after this job (by a later job or "
+                            "by hand), and reverting would overwrite those changes." + guide),
+                "conflicts": conflicts[:REVERT_LIST_MAX],
+                "counts": {"conflicts": len(conflicts), "would_restore": len(restore), "would_delete": len(delete),
+                           "unchanged": len(unchanged)},
+            }
+            if later:
+                payload["later_jobs"] = later
+            return _tool_result(payload, is_error=True)
+
+        # 4. 書き込み: 追加ファイルの削除 -> 変更・削除されたファイルの復元 (1 件ずつ直前に状態を確かめる)
+        restored: List[str] = []
+        deleted: List[str] = []
+        steps = [(rel, True) for rel in delete] + [(rel, False) for rel in restore]
+        for index, (rel, removing) in enumerate(steps):
+            parts = _revert_parts(rel) or []
+            if removing:
+                reason = _revert_delete(root, parts, post[rel])
+            else:
+                reason = _revert_restore(root, base_dir, parts, post[rel], base[rel])
+            if reason is not None:
+                done = len(restored) + len(deleted)
+                _log(f"job {job_id}: job_revert stopped at {escape_for_terminal(rel)} ({reason}) after {done} "
+                     f"file(s); {len(steps) - index} left")
+                return _tool_result({
+                    "error": "partial", "job_id": job_id, "failed_path": rel, "failed_reason": reason,
+                    "message": (f"Stopped at {rel} ({reason}). {done} file(s) were already put back and "
+                                f"{len(steps) - index} were not; nothing else was changed. Call job_revert again to "
+                                "continue with the rest (files already put back then count as unchanged)."),
+                    "restored": restored[:REVERT_LIST_MAX], "deleted": deleted[:REVERT_LIST_MAX],
+                    "remaining": len(steps) - index,
+                }, is_error=True)
+            (deleted if removing else restored).append(rel)
+
+        # 5. 全件成功: reverted_at を記録する (この job.json を書くのは revert だけ。自動削除からも外してある)
+        now = time.time()
+        rec.update(reverted_at=now, updated_at=now)
+        try:
+            self._save(rec)
+        except OSError as exc:
+            _log(f"job {job_id}: job_revert: could not record reverted_at: {exc!r}")
+            return _tool_result({
+                "error": "state_save_failed", "job_id": job_id,
+                "message": ("The files were put back, but the job record could not be updated. Call job_revert "
+                            "again to record it (the files then count as unchanged)."),
+            }, is_error=True)
+        _log(f"job {job_id} reverted: {len(restored)} restored, {len(deleted)} deleted, {len(unchanged)} unchanged")
+        return _tool_result({
+            "job_id": job_id, "reverted": True,
+            "restored": restored[:REVERT_LIST_MAX], "deleted": deleted[:REVERT_LIST_MAX],
+            "unchanged": unchanged[:REVERT_LIST_MAX],
+            "counts": {"restored": len(restored), "deleted": len(deleted), "unchanged": len(unchanged)},
+            "message": ("The files this job changed were put back to the snapshot taken before its run. Excluded "
+                        f"names (.git, .env*, ...) and {OUTPUTS_DIR}/ were not touched; empty folders the job created "
+                        "were left in place."),
+        })
+
+    def _later_jobs(self, rec: Mapping[str, Any], paths: Sequence[str]) -> List[Dict[str, Any]]:
+        """paths のどれかを変えた、rec より後に作られた直接編集モードの編集ジョブ (未 revert・post_hashes あり) を
+        新しい順に REVERT_LATER_JOBS_MAX 件まで。job.json を読むだけ (ロック不要)。"""
+        wanted = set(paths)
+        if not wanted:
+            return []
+        created = _created(rec)
+        found: List[Tuple[float, str, Dict[str, Any], List[str]]] = []
+        for other_id in list_job_ids(self.root):
+            if other_id == rec.get("job_id"):
+                continue
+            other = self._read_rec(other_id)
+            if other is None or other.get("mode") != "direct" or _task_of(other) != TASK_EDIT \
+                    or _created(other) <= created or other.get("reverted_at") is not None:
+                continue
+            _, hashes = _revert_hashes(other)
+            hit = sorted(wanted & set(hashes or ()))
+            if hit:
+                found.append((_created(other), other_id, other, hit))
+        found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [{"job_id": other_id, "state": other.get("state"), "label": valid_label(other.get("label")),
+                 "created_at": iso(other.get("created_at")), "paths": hit[:REVERT_LATER_PATHS]}
+                for _, other_id, other, hit in found[:REVERT_LATER_JOBS_MAX]]
 
     # --- 外部ソフト連携 (actions.json のアクション) ---------------------------------
 
@@ -2703,7 +3236,15 @@ class JobManager:
 
     def _slot_problem(self, task: str, scheduled: bool) -> Optional[Dict[str, Any]]:
         """提出できなければ busy の応答。予約 (scheduled) は種類ごとの枠を使わず、予約数の上限だけを見る。
-        種類ごとの枠は予約中 (wait_for あり) のジョブを数えない。呼び出し側で self._lock を保持すること。"""
+        種類ごとの枠は予約中 (wait_for あり) のジョブを数えない。job_revert の実行中は編集・action の提出を
+        (予約を含めて) 断る。呼び出し側で self._lock を保持すること。"""
+        if self._reverting and task in (TASK_EDIT, TASK_ACTION):
+            return _tool_result({
+                "error": "busy",
+                "message": ("job_revert is putting files in the workspace back right now; edit and action jobs cannot "
+                            "be submitted until it has finished. Retry shortly."),
+                "reverting_job_id": self._revert_job,
+            }, is_error=True)
         if scheduled:
             waiting = sorted((r for r in self._active.values() if r.get("wait_for")), key=_created)
             return self._busy("scheduled", MAX_SCHEDULED_JOBS, waiting) if len(waiting) >= MAX_SCHEDULED_JOBS \
@@ -2730,10 +3271,14 @@ class JobManager:
         return _tool_result({
             "error": "busy", "message": message,
             "active_job_id": holders[0]["job_id"], "active_state": holders[0]["state"],
-            "active_jobs": [{"job_id": r["job_id"], "state": r["state"], "engine": r.get("engine") or ENGINE_CLAUDE,
-                             "mode": _task_of(r), "label": valid_label(r.get("label"))}
-                            for r in sorted(self._active.values(), key=_created)],
+            "active_jobs": self._active_jobs(),
         }, is_error=True)
+
+    def _active_jobs(self) -> List[Dict[str, Any]]:
+        """busy の応答に添える未終了のジョブの一覧 (古い順)。呼び出し側で self._lock を保持すること。"""
+        return [{"job_id": r["job_id"], "state": r["state"], "engine": r.get("engine") or ENGINE_CLAUDE,
+                 "mode": _task_of(r), "label": valid_label(r.get("label"))}
+                for r in sorted(self._active.values(), key=_created)]
 
     def _prune_storage(self) -> None:
         """保存数が上限に達していたら、最も古い終了済みジョブのフォルダから削除して 1 件分の空きを作る。
@@ -2744,7 +3289,7 @@ class JobManager:
             return
         candidates: List[Tuple[float, str]] = []
         for job_id in ids:
-            if job_id in self._active:
+            if job_id in self._active or job_id == self._revert_job:  # revert 中のジョブは base を読むので消さない
                 continue
             rec = self._read_rec(job_id)
             if rec is not None and rec.get("state") in TERMINAL:
@@ -2853,6 +3398,8 @@ class JobManager:
                     resumable=self._resumable(rec), instruction_head=head[:INSTRUCTION_HEAD_CHARS])
         if rec.get("wait_for"):
             item["waiting_for"] = rec.get("wait_for")  # 予約中 (親ジョブの終了待ち)
+        if rec.get("reverted_at") is not None:
+            item["reverted_at"] = iso(rec.get("reverted_at"))  # job_revert で戻した編集ジョブ
         return item
 
     def _progress(self, job_id: str, proc: Any) -> Dict[str, Any]:
@@ -2980,8 +3527,13 @@ class JobManager:
                 out["diff_truncated"] = cut or bool(rec.get("diff_truncated"))
             if direct:
                 out["skipped"] = (rec.get("skipped") or [])[:100]  # 除外名・リンク等 (差分の対象外)
-        if direct:
-            out["note"] = "Any changes were made directly in the workspace and are kept (no rollback)."
+        if direct and rec.get("reverted_at") is not None:
+            out["reverted_at"] = iso(rec.get("reverted_at"))
+            out["note"] = ("The changes of this job were reverted with job_revert (the diff still shows what the job "
+                           "had changed).")
+        elif direct:
+            out["note"] = ("Any changes were made directly in the workspace and are kept (no automatic rollback; "
+                           "job_revert can undo them).")
         if omitted:
             out["hint"] = ("Some details were omitted (summary). Call job_get with detail='full' for the whole "
                            "report, every changed file, the unified diff and the skipped list.")
@@ -3502,7 +4054,8 @@ class JobManager:
         調査ジョブはスナップショットを取らないので、base の検査と差分の作成を省く。
         直接編集モードの編集ジョブは、さらに除外名の指紋 (excluded_before: 実行前) と実行後を比べ
         (excluded_paths_modified)、実行前に無かったリンク・ジャンクションが作業フォルダに増えていないかを見る
-        (unsafe_work_tree)。"""
+        (unsafe_work_tree)。差分を作れたら、job_revert 用に変更されたすべてのパスの実行後のハッシュ (post_hashes) を
+        fields に入れる (base が改ざんされていた・走査に失敗したときは記録しないので revert できない)。"""
         job_id = rec["job_id"]
         direct = rec.get("mode") == "direct"
         research = _task_of(rec) == TASK_RESEARCH
@@ -3559,6 +4112,10 @@ class JobManager:
                              f"workspace" + (f": {shown}" if shown else " (too many links to compare)"))
                         problems.append("unsafe_work_tree")
                     diff_text, truncated, changes = build_diff(job_dir / "base", root, rec["base_manifest"], after)
+                    # job_revert 用: 変更・追加・削除されたすべてのパスの実行後の SHA-256 (削除は None)。changes の
+                    # 上限 (TREE_MAX_FILES) で切る前の全件を記録する
+                    fields["post_hashes"] = {c["path"]: (after[c["path"]]["sha256"] if c["path"] in after else None)
+                                             for c in changes}
                 else:
                     diff_text, truncated, changes = build_diff(job_dir / "base", job_dir / "work",
                                                                rec["base_manifest"])

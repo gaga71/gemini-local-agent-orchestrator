@@ -380,14 +380,18 @@ def check_direct_jobs(tmp: Path, launcher: jobs.SubprocessLauncher, managers: Li
     pid = wait_pid(wsj / "child.pid")
     _, busy = job_tool(m, "job_submit", {"instruction": "EDIT second"})
     payload, _ = job_tool(m, "job_cancel", {"job_id": j3})
-    check("while a direct job runs: second submit is busy; cancel says changes are kept",
-          busy and payload.get("cancel_requested") is True and "no rollback" in str(payload.get("message")), payload)
+    check("while a direct job runs: second submit is busy; cancel says changes are kept (no automatic rollback; "
+          "job_revert can undo them)",
+          busy and payload.get("cancel_requested") is True
+          and "no automatic rollback" in str(payload.get("message")) and "job_revert" in str(payload.get("message")),
+          payload)
     info = wait_for(m, j3, jobs.TERMINAL)
     lines = (wsj / "notes.txt").read_text(encoding="utf-8").count("\n")
     check("cancelled direct job: process tree killed, changes stay in the workspace, diff still reported",
           info.get("state") == "cancelled" and pid_exited(pid) and lines == 3
           and {"path": "notes.txt", "status": "modified"} in (info.get("changes") or [])
-          and "no rollback" in str(info.get("note")), (info.get("state"), info.get("reason"), lines))
+          and "no automatic rollback" in str(info.get("note")) and "job_revert" in str(info.get("note")),
+          (info.get("state"), info.get("reason"), lines))
 
     # 実行直前の root 再検査: 提出後に root が差し替えられたら実行しない
     wsg = tmp / "wsg"
@@ -470,13 +474,13 @@ def check_http(tmp: Path, ws: Path, managers: List[jobs.JobManager]) -> None:
     _, payload = core.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                                       "params": {"name": "workspace_list", "arguments": {}}}, ps._mcp_methods(dummy))
     dummy_unknown = []
-    for name, arguments in (("job_wait", {"job_ids": ["0" * 32]}), ("action_list", {}),
-                            ("action_run", {"name": "x"}), ("model_list", {})):
+    for name, arguments in (("job_wait", {"job_ids": ["0" * 32]}), ("job_revert", {"job_id": "0" * 32}),
+                            ("action_list", {}), ("action_run", {"name": "x"}), ("model_list", {})):
         _, p = core.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                     "params": {"name": name, "arguments": arguments}}, ps._mcp_methods(dummy))
         dummy_unknown.append((p or {}).get("error", {}).get("code") == core.INVALID_PARAMS)
     check("dummy-mode jobs: tools = read_sample + job_submit / job_get / job_cancel / job_list (JOB_TOOLS as is), "
-          "workspace_* / job_wait / action_* / model_list are unknown tools",
+          "workspace_* / job_wait / job_revert / action_* / model_list are unknown tools",
           names == ["read_sample", "job_submit", "job_get", "job_cancel", "job_list"]
           and jobs.job_tools(False) is jobs.JOB_TOOLS
           and (payload or {}).get("error", {}).get("code") == core.INVALID_PARAMS and all(dummy_unknown),
@@ -516,23 +520,29 @@ def check_http(tmp: Path, ws: Path, managers: List[jobs.JobManager]) -> None:
     tools = rpc("tools/list").get("result", {}).get("tools", [])
     names = [t.get("name") for t in tools]
     submit_tool = next((t for t in tools if t.get("name") == "job_submit"), {})
-    check("direct mode tools/list (fixed order, 12 tools): read_sample + job tools (incl. job_list / job_wait) + "
-          "workspace_list / workspace_read / workspace_search + action_list / action_run + model_list",
-          names == ["read_sample", "job_submit", "job_get", "job_cancel", "job_list", "job_wait", "workspace_list",
-                    "workspace_read", "workspace_search", "action_list", "action_run", "model_list"]
-          and names == list(ps.DIRECT_TOOL_ORDER) and len(names) == 12, names)
-    check("job_submit description: no additional PC approval, direct edit, no rollback (destructiveHint)",
+    check("direct mode tools/list (fixed order, 13 tools): read_sample + job tools (incl. job_list / job_wait / "
+          "job_revert) + workspace_list / workspace_read / workspace_search + action_list / action_run + model_list",
+          names == ["read_sample", "job_submit", "job_get", "job_cancel", "job_list", "job_wait", "job_revert",
+                    "workspace_list", "workspace_read", "workspace_search", "action_list", "action_run", "model_list"]
+          and names == list(ps.DIRECT_TOOL_ORDER) and len(names) == 13, names)
+    revert_tool = next((t for t in tools if t.get("name") == "job_revert"), {})
+    check("job_submit description: no additional PC approval, direct edit, no automatic rollback but job_revert "
+          "(destructiveHint); job_revert itself is destructive and takes job_id + dry_run only",
           "no additional approval" in submit_tool.get("description", "")
-          and "no rollback" in submit_tool.get("description", "")
+          and "no automatic rollback" in submit_tool.get("description", "")
+          and "job_revert" in submit_tool.get("description", "")
           and submit_tool.get("annotations", {}).get("destructiveHint") is True
-          and jobs.JOB_TOOLS[0]["annotations"]["destructiveHint"] is False)
+          and jobs.JOB_TOOLS[0]["annotations"]["destructiveHint"] is False
+          and set(revert_tool.get("inputSchema", {}).get("properties", {})) == {"job_id", "dry_run"}
+          and revert_tool.get("annotations", {}).get("destructiveHint") is True, revert_tool)
     init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                               "clientInfo": {"name": "selftest", "version": "0"}}).get("result", {})
     instructions = init.get("instructions", "")
-    check("initialize instructions describe direct editing without additional approval and ask to switch "
-          "model / effort flexibly; they mention model_list / aliases and show the defaults (serverInfo.name "
-          "gemini-local-agent-orchestrator)",
+    check("initialize instructions describe direct editing without additional approval (no automatic rollback, "
+          "job_revert by hand) and ask to switch model / effort flexibly; they mention model_list / aliases and show "
+          "the defaults (serverInfo.name gemini-local-agent-orchestrator)",
           "no additional approval" in instructions and "workspace" in instructions
+          and "no automatic rollback" in instructions and "job_revert" in instructions
           and "model the user names" in instructions and "simple tasks" in instructions
           and "model_list" in instructions and "alias" in instructions
           and "defaults: " + jobs.describe_defaults(False) in instructions and "{model_defaults}" not in instructions

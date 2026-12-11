@@ -86,7 +86,7 @@ SSE なし）で、バッチリクエストは拒否します。ツールの結�
 | --- | --- | --- |
 | （なし） | 読み取りのみ | `read_sample` |
 | `MCP_JOBS_ENABLED=1` のみ | ダミープロジェクトのジョブ（検証用） | `read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`。すべてのジョブに `job_admin.py approve` が必要 |
-| `MCP_WORKSPACE_ROOT=<folder>` | **直接編集モード**（通常の利用） | 全 12 ツール：`read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`、`job_wait`、`workspace_list`、`workspace_read`、`workspace_search`、`action_list`、`action_run`、`model_list` |
+| `MCP_WORKSPACE_ROOT=<folder>` | **直接編集モード**（通常の利用） | 全 13 ツール：`read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`、`job_wait`、`job_revert`、`workspace_list`、`workspace_read`、`workspace_search`、`action_list`、`action_run`、`model_list` |
 
 `MCP_GPT_ENABLED=1` で `engine` 引数が加わります。直接編集モードでは、Claude Code CLI のジョブ（`engine="claude"`）と
 アクションのジョブは自動で開始します。Codex CLI のジョブ（`engine="gpt"`）が自動で開始するのは `MCP_GPT_AUTO_START=1` のときだけで、それ以外は最大 30 分間
@@ -157,7 +157,10 @@ stateDiagram-v2
    除外対象の名前の下で追加・変更・削除があれば `excluded_paths_modified` で失敗にします（`job_get` に出るのは
    理由コードだけ。サーバーのログには該当する除外エントリの相対パスだけを出し、中身は出しません）。実行前に
    無かったリンクやジャンクションが増えていれば `unsafe_work_tree` で失敗にします。どちらの場合も diff は作ります。
-5. **ロールバックなし**：最終状態にかかわらず、変更は作業フォルダに残ります。
+   diff を作れた場合は、追加・変更・削除された**すべての**パスの実行後の SHA-256（削除は `null`。`changes` の 500 件の
+   上限で切る前の全件）を、`job_revert`（4.8）用に `post_hashes` として `job.json` に保存します。
+5. **自動ロールバックなし**：最終状態にかかわらず、変更は作業フォルダに残ります。終了した編集ジョブは、求められた
+   ときだけ `job_revert`（4.8）で戻せます。
 
 ### 4.4 `job_submit` の引数
 
@@ -205,6 +208,7 @@ stateDiagram-v2
   `label`（直接編集モード）を指定すると、その label（大文字小文字を区別しない）のジョブだけに絞ってから `limit` を
   適用し、`total` も絞り込み後の件数になります。`slots` は絞り込みに関係なく全体の使用状況です。
 - `job_cancel(job_id)` は、待機中・予約中のジョブを取り消すか、実行中のジョブのプロセスツリー全体を終了させます。
+- `job_revert(job_id, dry_run=false)` は、終了した編集ジョブを手動で戻します（4.8）。
 - `model_list()`（引数なし）は、有効なエンジンごとに mode 別の既定の model / effort と、モデル ID と短縮名の一覧を
   返します（4.7）。
 
@@ -294,6 +298,48 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
 `job_submit(model=...)` は大文字小文字を区別せずに解決します：ジョブのエンジンの ID・短縮名 → その正確な ID
 （`job.json` に保存し、`job_get` に表示）。もう一方のエンジンの ID・短縮名 → `error: "model_wrong_engine"`（ジョブは
 作らない）。それ以外で形式に合うもの → そのまま通す（新しいモデルにすぐ対応できる）。
+
+### 4.8 手動ロールバック：`job_revert`
+
+`job_revert(job_id, dry_run=false)`（直接編集モードのみ。`job_id` は必須、`dry_run` は boolean。それ以外の引数、特に
+`force` はありません）は、終了した編集ジョブ 1 件のファイルを実行前のスナップショットの状態に戻します。
+
+**対象:** 直接編集モードの `edit` ジョブ（エンジンは問わない）で、終端状態（`succeeded`、`failed`、`cancelled` など）、
+`base_manifest` と `post_hashes` があり、`reverted_at` が無いもの。それ以外は `error: "not_revertable"` と `reason`：
+`not_an_edit_job`（調査・アクション）、`not_finished`、`already_reverted`、`no_snapshot`（開始していない）、
+`no_post_hashes`（ワーカーが動かなかった、実行後の走査に失敗した、`job_revert` より前のジョブ）、`base_modified`
+（`.jobs\<id>\base` を走査し直した結果が `base_manifest` と違う）。不明な ID は `not_found`。
+
+**排他:** `edit` または `action` のジョブが pending / running（予約中を含む）の間は `error: "busy"`。revert（dry run
+を含む）の実行中はマネージャーが内部の印を立て、新しい `edit` / `action` の投入と別の revert を `busy` にし（調査
+ジョブは受け付ける）、そのジョブのフォルダを保存数の自動削除から外します。ファイル I/O の間はマネージャーのロックを
+持ちません。
+
+**3 者比較:** `post_hashes` の各パスについて、現在のファイル（名前は 1 階層ずつ大文字小文字まで一致するものだけ）、
+ジョブの結果（`post_hashes`）、スナップショット（`base_manifest`）を比べます。
+
+| 現在の状態 | 処理 |
+| --- | --- |
+| ジョブの結果と同じ | 戻す：ジョブが追加したファイルは削除、変更・削除されたファイルは `base` から復元 |
+| スナップショットと同じ | 何もしない（`unchanged`。例：手で戻し済み） |
+| それ以外（後から変わった、リンク・ジャンクション、フォルダ、ハードリンク、読めない、不正・除外対象のパス） | **衝突** |
+
+- **衝突が 1 件でもあれば何も書きません**：`error: "conflict"` に `conflicts`（`path` と `reason`：
+  `changed_after_job`、`link`、`not_a_file`、`unreadable`、`unsafe_path`。100 件まで）と `later_jobs`（同じパスを
+  `post_hashes` に含む、後から作られた未 revert の編集ジョブ。新しい順に 10 件まで。この順に先に戻す）を付けます。
+- **`dry_run=true`** は `would_restore`、`would_delete`、`unchanged`、`conflicts`（それぞれ 100 件まで）、`counts`、
+  `revertable`、衝突があれば `later_jobs` を返し、何も書きません。
+- **書き込み:** 先に追加されたファイルを削除し、次にそれ以外を復元します。各パスは作業フォルダ内で 1 階層ずつ解決し
+  （リンク・ジャンクションと除外対象の名前は拒否。無いフォルダは作る）、書き込む直前にもう一度状態を確かめます。復元は
+  スナップショットのファイルを同じフォルダの一時ファイルに写して SHA-256 を `base_manifest` と照合し、`os.replace` で
+  原子的に置き換えます。最初の失敗で `error: "partial"`（`failed_path`、`failed_reason`：`changed_during_revert`、
+  `write_failed`、`base_modified`、`unsafe_path`。`restored`、`deleted`、`remaining`）を返して止まり、もう一度呼ぶと
+  残りだけを進めます（戻し済みのファイルは `unchanged` になる）。
+- **成功** — すべてのパスが成功したときだけ `job.json` に `reverted_at` を記録し（`job_get` と `job_list` に表示）、
+  `{"job_id", "reverted": true, "restored": [...], "deleted": [...], "unchanged": [...], "counts", "message"}` を返します
+  （一覧はそれぞれ 100 件まで）。revert できるのは 1 ジョブにつき 1 回です。
+- 触れないもの：除外対象の名前（`.git`、`.env*`、`node_modules`、鍵ファイルなど）、`outputs\`、フォルダそのもの
+  （ジョブが作った空のフォルダは残る）。ファイルの属性や更新時刻は戻しません。
 
 ## 5. 作業フォルダ用ツールと除外規則
 
@@ -423,7 +469,7 @@ MCP サーバーやツール名は公開しません。`action_run(name, text?, 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 public_selftest.py     # OAuth、メタデータ、MCP、トークン永続化（インプロセス）
 .\.venv\Scripts\python.exe -X utf8 workspace_selftest.py  # ルート検査、除外規則、直接編集ジョブ
-.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # 偽の Claude Code CLI によるジョブ機構（wait_sec・label を含む）
+.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # 偽の Claude Code CLI によるジョブ機構（wait_sec・label・job_revert を含む）
 .\.venv\Scripts\python.exe -X utf8 gpt_selftest.py        # 偽の Codex CLI による GPT ワーカー
 .\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json、action_admin、action_run、run-mcp（偽の MCP サーバー）
 ```

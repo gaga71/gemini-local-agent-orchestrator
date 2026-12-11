@@ -165,6 +165,29 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "nu
                   "result": "tamper worker finished", "modelUsage": {"claude-opus-5-5": {}}}))
 '''
 
+# job_revert 用の偽 Claude。cwd は作業フォルダ。指示文の各行を命令として実行する:
+#   "WRITE <path>=<text>" (<text> + 改行を書く。途中のフォルダは作る) / "DELETE <path>" /
+#   "WAIT <name>" (この偽 CLI と同じフォルダに <name>.go ができるまで待つ)
+FAKE_REVERT_CLI = r'''
+import json, os, sys, time
+text = sys.stdin.buffer.read().decode("utf-8")
+for line in text.splitlines():
+    if line.startswith("WRITE "):
+        path, _, data = line[len("WRITE "):].partition("=")
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(data + "\n")
+    elif line.startswith("DELETE "):
+        os.remove(line[len("DELETE "):])
+    elif line.startswith("WAIT "):
+        flag = os.path.join(os.path.dirname(os.path.abspath(__file__)), line[len("WAIT "):].strip() + ".go")
+        deadline = time.time() + 120
+        while not os.path.exists(flag) and time.time() < deadline:
+            time.sleep(0.05)
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "duration_ms": 5,
+                  "result": "revert worker finished", "modelUsage": {"claude-opus-5-5": {}}}))
+'''
+
 # ゲートウェイ側の環境にだけ置く目印。ワーカーへ継承されないことを確認する。
 CANARY_ENV = {"MCP_OAUTH_CLIENT_SECRET_SHA256": "selftest-canary", "ANTHROPIC_API_KEY": "selftest-canary"}
 
@@ -333,7 +356,7 @@ def check_static() -> None:
     check("direct-mode job_submit schema: instruction + mode (edit / research) / continue_from / model (pattern, "
           "max 64) / effort (low..max) / timeout_min (1-60) / wait_sec (0-45, default 0) / label; no engine without "
           "GPT",
-          list(direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait", "model_list"]
+          list(direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait", "job_revert", "model_list"]
           and set(sub_props) == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min", "wait_sec",
                                  "label"}
           and sub_props["mode"].get("enum") == ["edit", "research"]
@@ -400,6 +423,22 @@ def check_static() -> None:
           and "model_list" in jobs.ALL_JOB_TOOL_NAMES and "model_list" not in jobs.JOB_TOOL_NAMES
           and "alias" in model_list_tool.get("description", "")
           and "model_list" in sub_props.get("model", {}).get("description", ""), model_list_tool)
+    revert_tool = direct.get("job_revert", {})
+    revert_schema = revert_tool.get("inputSchema", {})
+    revert_props = revert_schema.get("properties", {})
+    check("direct-mode job_revert: job_id (required, 32 hex) + dry_run (optional boolean, default false), "
+          "additionalProperties false, destructive; a job tool (ALL_JOB_TOOL_NAMES) but not in the dummy-mode "
+          "JOB_TOOLS; job_submit / job_cancel mention it (no automatic rollback)",
+          set(revert_props) == {"job_id", "dry_run"} and revert_schema.get("required") == ["job_id"]
+          and revert_props["job_id"].get("pattern") == "^[0-9a-f]{32}$"
+          and revert_props["dry_run"].get("type") == "boolean" and revert_props["dry_run"].get("default") is False
+          and revert_schema.get("additionalProperties") is False
+          and revert_tool.get("annotations", {}).get("destructiveHint") is True
+          and revert_tool.get("annotations", {}).get("readOnlyHint") is False
+          and "job_revert" in jobs.ALL_JOB_TOOL_NAMES and "job_revert" not in jobs.JOB_TOOL_NAMES
+          and "conflict" in revert_tool.get("description", "")
+          and "no automatic rollback" in submit_desc and "job_revert" in submit_desc
+          and "job_revert" in direct.get("job_cancel", {}).get("description", ""), revert_tool)
 
     # --- モデル表 (models.json) の解決と、報告されたモデルの照合 (厳密な一致) ---------------------------
     table = jobs.load_models(Path(tempfile.gettempdir()) / f"no-models-{uuid.uuid4().hex}.json")
@@ -668,9 +707,12 @@ def check_validation(jm: jobs.JobManager) -> None:
           invalid_params(lambda: jm.call_tool("job_list", {"label": "案件"}))
           and invalid_params(lambda: jm.list_jobs(label="案件"))
           and invalid_params(lambda: jm.submit("x", label="案件")))
-    check("dummy mode: job_get takes no detail, job_wait / model_list / action_list / action_run are unknown tools",
+    check("dummy mode: job_get takes no detail, job_wait / job_revert / model_list / action_list / action_run are "
+          "unknown tools (revert() refuses too)",
           invalid_params(lambda: jm.call_tool("job_get", {"job_id": "0" * 32, "detail": "full"}))
           and invalid_params(lambda: jm.call_tool("job_wait", {"job_ids": ["0" * 32]}))
+          and invalid_params(lambda: jm.call_tool("job_revert", {"job_id": "0" * 32}))
+          and invalid_params(lambda: jm.revert("0" * 32))
           and invalid_params(lambda: jm.call_tool("model_list", {}))
           and invalid_params(lambda: jm.list_models())
           and invalid_params(lambda: jm.call_tool("action_list", {}))
@@ -2271,6 +2313,237 @@ def check_direct_post_checks(tmp: Path, managers: List[jobs.JobManager]) -> None
           (info.get("state"), info.get("reason")))
 
 
+def check_revert(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    """job_revert (直接編集モード): 実行後ハッシュ (post_hashes) の記録・dry_run・復元と追加ファイルの削除・後続ジョブの
+    上書きによる conflict・手で戻したファイル (unchanged)・二重 revert の拒否・編集ジョブ実行中の busy・revert 中の
+    提出の拒否・partial からの再実行・対象外のジョブ。ワーカーは指示文の WRITE / DELETE / WAIT 行に従う偽 CLI
+    (FAKE_REVERT_CLI)。"""
+    fake = tmp / "fake_revert.py"
+    fake.write_text(FAKE_REVERT_CLI, encoding="utf-8")
+    launcher = jobs.SubprocessLauncher([sys.executable, "-I", str(fake)], jobs.build_child_env(os.environ))
+    ws = tmp / "revert-ws"
+    (ws / "sub").mkdir(parents=True)
+    files = {"keep.txt": "keep\n", "mod.txt": "original\n", "gone.txt": "to be deleted\n", "sub/deep.txt": "deep\n"}
+    for rel, text in files.items():
+        (ws / rel).write_bytes(text.encode("utf-8"))
+    (ws / ".env").write_bytes(b"SECRET=1\n")
+    root = workspace.check_root(str(ws))
+    jm = jobs.JobManager(launcher, root=tmp / "revert-jobs", poll_interval=0.05, workspace_root=root,
+                         models_path=tmp / "models-absent.json")
+    jm.prepare()
+    managers.append(jm)  # 最後に shutdown してロックを解放する
+    jm.start()
+
+    def read(rel: str) -> Optional[str]:
+        path = ws / rel
+        return path.read_bytes().decode("utf-8") if path.exists() else None
+
+    def sha(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def run(*lines: str) -> Tuple[str, Dict[str, Any]]:
+        jid, _, _ = submit(jm, "\n".join(lines))
+        return jid, wait_for(jm, jid, jobs.TERMINAL)
+
+    def revert(job_id: str, **args: Any) -> Tuple[Dict[str, Any], bool]:
+        return tool(jm, "job_revert", {"job_id": job_id, **args})
+
+    def record(job_id: str) -> Dict[str, Any]:
+        return jobs.read_json(jm.root / job_id / "job.json") or {}
+
+    # --- 入力検査 -----------------------------------------------------------------------------
+    bad: List[Any] = [{}, {"job_id": "0" * 31}, {"job_id": "..\\x"}, {"job_id": "A" * 32}, {"job_id": 5},
+                      {"job_id": "0" * 32, "dry_run": "true"}, {"job_id": "0" * 32, "dry_run": 1},
+                      {"job_id": "0" * 32, "dry_run": None}, {"job_id": "0" * 32, "force": True}, "not-an-object"]
+    payload, is_error = revert("0" * 32)
+    check("job_revert rejects a missing / malformed job_id, a non-boolean dry_run and extra args (no force option) "
+          "-> INVALID_PARAMS; an unknown job -> not_found",
+          all(invalid_params(lambda a=a: jm.call_tool("job_revert", a)) for a in bad)
+          and is_error and payload.get("error") == "not_found", payload)
+
+    # --- ジョブ A: 変更・追加 (フォルダごと)・削除。post_hashes の記録 -----------------------------------
+    ja, info = run("WRITE mod.txt=changed by A", "WRITE sub/new.txt=added by A", "WRITE newdir/x.txt=added by A",
+                   "DELETE gone.txt")
+    rec_a = record(ja)
+    check("edit job A succeeded; job.json records post_hashes (after-run SHA-256, deleted -> null) for every changed "
+          "path; job_get does not show them",
+          info.get("state") == "succeeded"
+          and rec_a.get("post_hashes") == {"mod.txt": sha("changed by A\n"), "sub/new.txt": sha("added by A\n"),
+                                           "newdir/x.txt": sha("added by A\n"), "gone.txt": None}
+          and "post_hashes" not in info and "reverted_at" not in rec_a,
+          (info.get("state"), info.get("reason"), rec_a.get("post_hashes")))
+
+    payload, is_error = revert(ja, dry_run=True)
+    check("dry_run on A: would_restore [gone.txt, mod.txt], would_delete [newdir/x.txt, sub/new.txt], no conflicts; "
+          "nothing is written (files and job.json unchanged)",
+          not is_error and payload.get("dry_run") is True and payload.get("revertable") is True
+          and payload.get("would_restore") == ["gone.txt", "mod.txt"]
+          and payload.get("would_delete") == ["newdir/x.txt", "sub/new.txt"]
+          and payload.get("conflicts") == [] and payload.get("unchanged") == []
+          and read("mod.txt") == "changed by A\n" and read("gone.txt") is None
+          and read("sub/new.txt") == "added by A\n" and "reverted_at" not in record(ja), payload)
+
+    # --- ジョブ B が同じファイルを上書き -> A の revert は conflict ----------------------------------------
+    jb, info = run("WRITE mod.txt=changed by B")
+    payload, is_error = revert(ja)
+    later = payload.get("later_jobs") or []
+    check("revert A after a later job B changed mod.txt -> conflict (mod.txt: changed_after_job) naming B as the "
+          "later job to revert first (newest first); nothing is written",
+          info.get("state") == "succeeded" and is_error and payload.get("error") == "conflict"
+          and payload.get("conflicts") == [{"path": "mod.txt", "reason": "changed_after_job"}]
+          and [j.get("job_id") for j in later] == [jb] and later[0].get("paths") == ["mod.txt"]
+          and "newest first" in str(payload.get("message")) and jb in str(payload.get("message"))
+          and read("mod.txt") == "changed by B\n" and read("sub/new.txt") == "added by A\n"
+          and read("newdir/x.txt") == "added by A\n" and read("gone.txt") is None
+          and "reverted_at" not in record(ja), payload)
+    payload, is_error = revert(ja, dry_run=True)
+    check("dry_run on A now reports the conflict as well (revertable false, later_jobs [B]) and writes nothing",
+          not is_error and payload.get("revertable") is False
+          and payload.get("conflicts") == [{"path": "mod.txt", "reason": "changed_after_job"}]
+          and [j.get("job_id") for j in payload.get("later_jobs") or []] == [jb]
+          and payload.get("would_delete") == ["newdir/x.txt", "sub/new.txt"] and read("mod.txt") == "changed by B\n",
+          payload)
+
+    # --- 編集ジョブの実行中は busy ------------------------------------------------------------------
+    jc, _, _ = submit(jm, "WAIT revert_c")
+    wait_for(jm, jc, {"running"})
+    payload, is_error = revert(jb)
+    dry, dry_error = revert(jb, dry_run=True)
+    own, _ = revert(jc)
+    check("job_revert (and its dry_run) while an edit job is running -> busy (active_job_id = that job), nothing "
+          "written; the running job itself -> not_revertable (not_finished)",
+          is_error and payload.get("error") == "busy" and payload.get("active_job_id") == jc
+          and dry_error and dry.get("error") == "busy" and read("mod.txt") == "changed by B\n"
+          and own.get("error") == "not_revertable" and own.get("reason") == "not_finished", (payload, dry, own))
+    (tmp / "revert_c.go").write_text("go", encoding="ascii")
+    wait_for(jm, jc, jobs.TERMINAL)
+
+    # --- revert の実行中は編集の提出と別の revert を断る (調査は受け付ける) --------------------------------
+    with jm._lock:
+        jm._reverting, jm._revert_job = True, jb
+    try:
+        edit_payload, edit_error = tool(jm, "job_submit", {"instruction": "WRITE never.txt=x"})
+        other_payload, other_error = revert(ja)
+        research_payload, research_error = tool(jm, "job_submit", {"instruction": "look around", "mode": "research"})
+    finally:
+        with jm._lock:
+            jm._reverting, jm._revert_job = False, None
+    jr = str(research_payload.get("job_id") or "")
+    check("while a revert runs: job_submit (edit) -> busy mentioning job_revert, another job_revert -> busy; a "
+          "research job is still accepted",
+          edit_error and edit_payload.get("error") == "busy" and "job_revert" in str(edit_payload.get("message"))
+          and other_error and other_payload.get("error") == "busy" and not research_error and len(jr) == 32
+          and read("never.txt") is None, (edit_payload, other_payload, research_payload))
+    wait_for(jm, jr, jobs.TERMINAL)
+
+    # --- 新しい順に戻す: B -> A ----------------------------------------------------------------
+    payload, is_error = revert(jb)
+    check("revert B (the newest) -> reverted: mod.txt back to A's version (restored [mod.txt]); reverted_at recorded",
+          not is_error and payload.get("reverted") is True and payload.get("restored") == ["mod.txt"]
+          and payload.get("deleted") == [] and payload.get("unchanged") == [] and read("mod.txt") == "changed by A\n"
+          and isinstance(record(jb).get("reverted_at"), (int, float)), payload)
+    payload, is_error = revert(jb)
+    check("reverting B again -> not_revertable (already_reverted); nothing written",
+          is_error and payload.get("error") == "not_revertable" and payload.get("reason") == "already_reverted"
+          and read("mod.txt") == "changed by A\n", payload)
+    payload, is_error = revert(ja)
+    leftovers = [p.name for p in ws.rglob("*.revert.tmp")]
+    check("revert A -> reverted: mod.txt / gone.txt restored from the snapshot, the added sub/new.txt and "
+          "newdir/x.txt deleted; other files and the excluded .env untouched; no temporary files left",
+          not is_error and payload.get("reverted") is True
+          and payload.get("restored") == ["gone.txt", "mod.txt"]
+          and payload.get("deleted") == ["newdir/x.txt", "sub/new.txt"] and payload.get("unchanged") == []
+          and all(read(rel) == text for rel, text in files.items())
+          and read("sub/new.txt") is None and read("newdir/x.txt") is None
+          and (ws / ".env").read_bytes() == b"SECRET=1\n" and not leftovers, (payload, leftovers))
+    info = get(jm, ja)
+    listed = [j for j in (tool(jm, "job_list", {})[0].get("jobs") or []) if j.get("job_id") == ja]
+    payload, is_error = revert(ja, dry_run=True)
+    check("after the revert: job_get / job_list show reverted_at (job_get with a note); job_revert on A again (even "
+          "dry_run) -> already_reverted",
+          isinstance(info.get("reverted_at"), str) and "reverted with job_revert" in str(info.get("note"))
+          and bool(listed) and listed[0].get("reverted_at") == info.get("reverted_at")
+          and is_error and payload.get("reason") == "already_reverted",
+          (info.get("reverted_at"), info.get("note"), listed, payload))
+
+    # --- 手で元に戻したファイルは unchanged ------------------------------------------------------
+    jd, info = run("WRITE keep.txt=changed by D", "WRITE d.txt=added by D")
+    (ws / "keep.txt").write_bytes(b"keep\n")
+    (ws / "d.txt").unlink()
+    payload, is_error = revert(jd)
+    check("files put back by hand count as unchanged (current == snapshot, an added file already gone too) -> "
+          "reverted with nothing to write",
+          info.get("state") == "succeeded" and not is_error and payload.get("reverted") is True
+          and payload.get("unchanged") == ["d.txt", "keep.txt"] and payload.get("restored") == []
+          and payload.get("deleted") == [] and read("keep.txt") == "keep\n", payload)
+
+    # --- 手で変えたファイル (後続ジョブなし) は conflict ----------------------------------------------
+    je, info = run("WRITE e.txt=added by E")
+    (ws / "e.txt").write_bytes(b"edited by hand\n")
+    payload, is_error = revert(je)
+    check("a file changed by hand after the job -> conflict without later_jobs (the message says to put it back by "
+          "hand; no force option); nothing written",
+          is_error and payload.get("error") == "conflict" and "later_jobs" not in payload
+          and payload.get("conflicts") == [{"path": "e.txt", "reason": "changed_after_job"}]
+          and "by hand" in str(payload.get("message")) and read("e.txt") == "edited by hand\n", payload)
+
+    # --- 取り消したジョブも戻せる ---------------------------------------------------------------
+    jg, _, _ = submit(jm, "WRITE g.txt=added by G\nWAIT revert_g")
+    deadline = time.time() + 30
+    while read("g.txt") is None and time.time() < deadline:
+        time.sleep(0.05)
+    tool(jm, "job_cancel", {"job_id": jg})
+    info = wait_for(jm, jg, jobs.TERMINAL)
+    payload, is_error = revert(jg)
+    check("a cancelled edit job keeps its changes but can be reverted (the file it added is deleted)",
+          info.get("state") == "cancelled" and not is_error and payload.get("deleted") == ["g.txt"]
+          and read("g.txt") is None, (info.get("state"), payload))
+
+    # --- 途中で失敗 -> partial (reverted_at なし)、再実行で残りだけ進む ---------------------------------
+    jh, info = run("WRITE h.txt=added by H", "WRITE keep.txt=changed by H", "WRITE mod.txt=changed by H")
+    real_restore = jobs._revert_restore
+
+    def flaky_restore(root_: Path, base_dir: Path, parts: Any, expected: Any, base_sha: str) -> Optional[str]:
+        if list(parts) == ["mod.txt"]:
+            return "write_failed"
+        return real_restore(root_, base_dir, parts, expected, base_sha)
+
+    jobs._revert_restore = flaky_restore
+    try:
+        partial, partial_error = revert(jh)
+    finally:
+        jobs._revert_restore = real_restore
+    state_after_partial = (read("h.txt"), read("keep.txt"), read("mod.txt"), "reverted_at" in record(jh))
+    payload, is_error = revert(jh)
+    check("a failure part way -> partial (failed_path mod.txt; h.txt deleted and keep.txt restored before it; no "
+          "reverted_at); calling job_revert again finishes only the rest (restored [mod.txt], the others unchanged)",
+          info.get("state") == "succeeded" and partial_error and partial.get("error") == "partial"
+          and partial.get("failed_path") == "mod.txt" and partial.get("failed_reason") == "write_failed"
+          and partial.get("deleted") == ["h.txt"] and partial.get("restored") == ["keep.txt"]
+          and partial.get("remaining") == 1
+          and state_after_partial == (None, "keep\n", "changed by H\n", False)
+          and not is_error and payload.get("restored") == ["mod.txt"] and payload.get("deleted") == []
+          and payload.get("unchanged") == ["h.txt", "keep.txt"] and read("mod.txt") == "original\n",
+          (partial, state_after_partial, payload))
+
+    # --- 対象外: 調査ジョブ・post_hashes の無いジョブ・base が改ざんされたジョブ ------------------------------
+    payload, _ = revert(jr)
+    check("a research job -> not_revertable (not_an_edit_job)",
+          payload.get("error") == "not_revertable" and payload.get("reason") == "not_an_edit_job", payload)
+    rec_e = record(je)
+    rec_e.pop("post_hashes", None)
+    jobs.write_json_atomic(jm.root / je / "job.json", rec_e)
+    payload, _ = revert(je)
+    check("an edit job without post_hashes (e.g. from before job_revert) -> not_revertable (no_post_hashes)",
+          payload.get("error") == "not_revertable" and payload.get("reason") == "no_post_hashes", payload)
+    jf, info = run("WRITE f.txt=added by F")
+    (jm.root / jf / "base" / "keep.txt").write_bytes(b"tampered snapshot\n")
+    payload, _ = revert(jf)
+    check("a job whose snapshot (base) was modified -> not_revertable (base_modified); nothing written",
+          info.get("state") == "succeeded" and payload.get("error") == "not_revertable"
+          and payload.get("reason") == "base_modified" and read("f.txt") == "added by F\n", payload)
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
@@ -2296,6 +2569,7 @@ def main() -> int:
                 check_wait_and_schedule(tmp, managers)
                 check_labels(tmp, managers)
                 check_direct_post_checks(tmp, managers)
+                check_revert(tmp, managers)
             finally:
                 for jm in managers:
                     with contextlib.suppress(Exception):

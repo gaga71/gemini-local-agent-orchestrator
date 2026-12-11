@@ -233,9 +233,10 @@ def check_static() -> None:
               for tools in (plain_dummy, dummy_gpt) for name in ("job_submit", "job_list"))
           and all("label" in tools[name]["inputSchema"]["properties"]
                   for tools in (plain_direct, gpt) for name in ("job_list", "job_wait")))
-    check("direct-mode job tools (with and without GPT) end with job_wait + model_list; dummy mode has neither",
+    check("direct-mode job tools (with and without GPT) end with job_wait + job_revert + model_list; dummy mode has "
+          "none of them",
           list(gpt) == list(plain_direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait",
-                                              "model_list"]
+                                              "job_revert", "model_list"]
           and list(dummy_gpt) == list(plain_dummy) == ["job_submit", "job_get", "job_cancel", "job_list"],
           (list(gpt), list(dummy_gpt)))
     check("direct mode with GPT: tool descriptions show the GPT defaults from the model table",

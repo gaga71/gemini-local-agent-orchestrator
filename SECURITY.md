@@ -45,6 +45,8 @@ secret **and** your password. Such a party can, without further confirmation on 
 - With `-EnableGpt -GptAutoStart`: have Codex CLI edit the workspace, **run commands inside its sandbox**, and — because
   its sandbox can read outside the workspace — **read files elsewhere on the PC that your Windows user can read**.
 - In research mode with GPT: search the web (so data it has read could be included in search queries).
+- Revert finished edit jobs with `job_revert` (which rewrites or deletes the files those jobs touched — only while they
+  are still exactly as the job left them).
 - Cancel jobs, and consume your Claude / ChatGPT plan quota.
 
 A token holder **cannot**: change the workspace root, register or change actions, pick another tool of an MCP
@@ -117,8 +119,13 @@ design, so with `-GptAutoStart` files such as those in `.private\` can also be r
   credentials and the bridge's own `.private\` folder) and return them in the report. Leave `-GptAutoStart` off if
   that is not acceptable. `autostart.ps1 -Install` enables GPT only when you pass `-EnableGpt`, and auto-start only
   when you also pass `-GptAutoStart`.
-- **No rollback.** Edits are applied directly. Failed, cancelled or timed-out jobs keep their partial changes.
-  Use git (or backups) in the workspace.
+- **No automatic rollback; `job_revert` is limited.** Edits are applied directly. Failed, cancelled or timed-out jobs
+  keep their partial changes until someone calls `job_revert`. That manual rollback restores only files that are still
+  exactly as the job left them (anything changed afterwards is a conflict and nothing is written); it never restores
+  excluded names (`.git`, `.env*`, `node_modules`, key files, …) or `outputs\`, does not remove folders, cannot undo
+  writes outside the workspace or anything an action did, and works only for edit jobs that recorded their post-run
+  state (`post_hashes`; not research / action jobs, jobs that never ran or older jobs). It relies on the job's
+  snapshot in `.jobs\<id>\base` and refuses if that no longer matches. Use git (or backups) in the workspace.
 - **`label` is not a boundary.** A job's `label` is an arbitrary tag for finding jobs (`job_list` / `job_wait`), not
   an authorization or isolation boundary: any token holder can see, wait for and cancel jobs of every label.
 - **Prompt injection.** Files in the workspace, web pages (GPT research) and previous reports (handoff) are input to

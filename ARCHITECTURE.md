@@ -84,7 +84,7 @@ are rejected. Tool results are JSON text in `content[0].text` with `isError` set
 | --- | --- | --- |
 | (none) | read-only | `read_sample` |
 | `MCP_JOBS_ENABLED=1` only | dummy-project jobs (verification) | `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`; every job needs `job_admin.py approve` |
-| `MCP_WORKSPACE_ROOT=<folder>` | **direct-edit mode** (normal use) | all 12 tools: `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`, `job_wait`, `workspace_list`, `workspace_read`, `workspace_search`, `action_list`, `action_run`, `model_list` |
+| `MCP_WORKSPACE_ROOT=<folder>` | **direct-edit mode** (normal use) | all 13 tools: `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`, `job_wait`, `job_revert`, `workspace_list`, `workspace_read`, `workspace_search`, `action_list`, `action_run`, `model_list` |
 
 `MCP_GPT_ENABLED=1` adds the `engine` argument. In direct-edit mode, Claude Code CLI jobs (`engine="claude"`) and
 action jobs start automatically; Codex CLI jobs (`engine="gpt"`) start automatically only with `MCP_GPT_AUTO_START=1`, otherwise they wait up to 30 minutes for
@@ -155,7 +155,10 @@ The newest 50 job folders are kept in `.jobs\`; older finished ones are deleted 
    Anything added, changed or deleted under the excluded names fails the job with `excluded_paths_modified`
    (`job_get` shows only the code; the server log lists the affected excluded paths, never their contents). A link
    or junction that was not there before the run fails it with `unsafe_work_tree`. The diff is still produced.
-5. **No rollback**: changes stay in the workspace whatever the final state.
+   If the diff could be built, the SHA-256 after the run of **every** added / changed / deleted path (deleted →
+   `null`; not cut at the 500-entry `changes` limit) is stored in `job.json` as `post_hashes` for `job_revert` (4.8).
+5. **No automatic rollback**: changes stay in the workspace whatever the final state. `job_revert` (4.8) undoes a
+   finished edit job only when asked.
 
 ### 4.4 `job_submit` arguments
 
@@ -205,6 +208,7 @@ Other job tools:
   `label` (direct-edit mode), only jobs with that label (case-insensitive) are kept before `limit` is applied, and
   `total` counts the matches; `slots` still counts every job.
 - `job_cancel(job_id)` cancels pending / scheduled jobs or terminates a running job's whole process tree.
+- `job_revert(job_id, dry_run=false)` manually undoes a finished edit job (see 4.8).
 - `model_list()` (no arguments) returns, per enabled engine, the default model / effort for each mode and the model
   ids with their aliases (see 4.7).
 
@@ -293,6 +297,49 @@ most 50 models per engine and 10 aliases per model, and must be unique within an
 `job_submit(model=...)` is resolved case-insensitively: an id or alias of the job's engine → that exact id (stored in
 `job.json` and shown by `job_get`); an id or alias of the other engine → `error: "model_wrong_engine"` (nothing is
 created); anything else that matches the format → passed through unchanged, so newly released models work at once.
+
+### 4.8 Manual rollback: `job_revert`
+
+`job_revert(job_id, dry_run=false)` (direct-edit mode only; `job_id` required, `dry_run` boolean; nothing else — in
+particular no `force`) puts the files of one finished edit job back to its pre-run snapshot.
+
+**Eligible:** a direct-edit `edit` job (any engine) in a terminal state (`succeeded`, `failed`, `cancelled`, …) with a
+`base_manifest`, `post_hashes` and no `reverted_at`. Otherwise `error: "not_revertable"` with `reason`:
+`not_an_edit_job` (research / action), `not_finished`, `already_reverted`, `no_snapshot` (never started),
+`no_post_hashes` (the worker never ran, the post-run scan failed, or the job predates `job_revert`), `base_modified`
+(a fresh scan of `.jobs\<id>\base` differs from `base_manifest`). Unknown IDs → `not_found`.
+
+**Mutual exclusion:** while any `edit` or `action` job is pending or running (scheduled ones included) →
+`error: "busy"`. While a revert (or dry run) is in progress the manager sets an internal flag: new `edit` / `action`
+submissions and other reverts get `busy` (research jobs are still accepted), and the job's folder is kept out of the
+automatic storage cleanup. The manager lock is not held during file I/O.
+
+**Three-way comparison** for every path in `post_hashes`, using the current file (names matched exactly, component by
+component), the job's result (`post_hashes`) and the snapshot (`base_manifest`):
+
+| Current state | Action |
+| --- | --- |
+| equals the job's result | put back: a file the job added is deleted; a changed / deleted file is restored from `base` |
+| equals the snapshot | nothing (`unchanged`; e.g. already put back by hand) |
+| anything else (changed afterwards, a link / junction, a folder, a hard link, unreadable, an invalid / excluded path) | **conflict** |
+
+- **Any conflict → nothing is written**: `error: "conflict"` with `conflicts` (`path`, `reason`: `changed_after_job`,
+  `link`, `not_a_file`, `unreadable`, `unsafe_path`; up to 100) and `later_jobs` — later, not yet reverted edit jobs
+  whose `post_hashes` include those paths, newest first (up to 10), to revert first in that order.
+- **`dry_run=true`** returns `would_restore`, `would_delete`, `unchanged`, `conflicts` (up to 100 each), `counts`,
+  `revertable` and, with conflicts, `later_jobs`; it writes nothing.
+- **Writing:** first the added files are deleted, then the others restored. Each path is resolved component by
+  component in the workspace (links / junctions and excluded names refused; missing folders are created) and checked
+  again just before the write. A restore copies the snapshot file into a temporary file in the same folder, verifies
+  its SHA-256 against `base_manifest`, then replaces the target with `os.replace` (atomic). On the first failure the
+  revert stops with `error: "partial"` (`failed_path`, `failed_reason`: `changed_during_revert`, `write_failed`,
+  `base_modified`, `unsafe_path`; `restored`, `deleted`, `remaining`); calling it again finishes only the rest (files
+  already put back then count as `unchanged`).
+- **Success** — only after every path succeeded is `reverted_at` written to `job.json` (shown by `job_get` and
+  `job_list`): `{"job_id", "reverted": true, "restored": [...], "deleted": [...], "unchanged": [...], "counts", "message"}`
+  (lists up to 100 each). A job can be reverted once.
+- Never touched: excluded names (`.git`, `.env*`, `node_modules`, key files, …), `outputs\`, and folders themselves
+  (empty folders created by the job stay). File attributes and timestamps are not restored.
 
 ## 5. Workspace tools and exclusions
 
@@ -418,7 +465,7 @@ value. `public_server.py --check-config` validates without starting or touching 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 public_selftest.py     # OAuth, metadata, MCP, token persistence (in-process)
 .\.venv\Scripts\python.exe -X utf8 workspace_selftest.py  # root checks, exclusions, direct-edit jobs
-.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # job machinery (incl. wait_sec, label) with a fake Claude Code CLI
+.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # job machinery (incl. wait_sec, label, job_revert) with a fake Claude Code CLI
 .\.venv\Scripts\python.exe -X utf8 gpt_selftest.py        # GPT worker with a fake Codex CLI
 .\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json, action_admin, action_run, run-mcp (fake MCP server)
 ```
