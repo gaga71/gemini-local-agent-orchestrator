@@ -24,14 +24,14 @@
         "claude-haiku-4-5-20251001": []
       },
       "defaults": {
-        "edit": {
-          "model": "opus",
-          "effort": "xhigh"
-        },
-        "research": {
-          "model": "fable",
-          "effort": "high"
-        }
+        "edit": [
+          "opus",
+          "xhigh"
+        ],
+        "research": [
+          "fable",
+          "high"
+        ]
       }
     },
     "gpt": {
@@ -58,14 +58,34 @@
         "gpt-5.3-codex": []
       },
       "defaults": {
-        "edit": {
-          "model": "sol",
-          "effort": "high"
-        },
-        "research": {
-          "model": "luna",
-          "effort": "xhigh"
-        }
+        "edit": [
+          "sol",
+          "high"
+        ],
+        "research": [
+          "luna",
+          "xhigh"
+        ]
+      }
+    },
+    "agy": {
+      "models": {
+        "gemini-4-neon": [
+          "neon"
+        ],
+        "gemini-3.5-pro": [
+          "pro"
+        ]
+      },
+      "defaults": {
+        "edit": [
+          "neon",
+          "high"
+        ],
+        "research": [
+          "neon",
+          "high"
+        ]
       }
     }
   }

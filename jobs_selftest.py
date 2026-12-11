@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """編集ジョブ機構の自己テスト (jobs.py / approval.json の記録 / public_server.py の jobs 部分)。
 
-* 実際の Claude Code は起動しない。Python で書いた偽 CLI を、本番と同じ SubprocessLauncher
+* 実際の Claude Code / Antigravity CLI (agy) は起動しない。Python で書いた偽 CLI を、本番と同じ SubprocessLauncher
   (Job Object・一時停止起動・stdin・出力上限・kill) 経由で起動して検証する。
 * 作業はすべて一時フォルダで行う。実際の .jobs・実設定・実シークレットには触れない。
 * Windows 専用 (Job Object を使うため)。所要時間は数十秒。
@@ -2992,11 +2992,11 @@ def check_engine_specs(tmp: Path, managers: List[jobs.JobManager]) -> None:
         frozen = False
     except dataclasses.FrozenInstanceError:
         frozen = True
-    check("ENGINE_SPECS is the single definition: ENGINES == tuple(ENGINE_SPECS) == ('claude', 'gpt'), each entry a "
-          "frozen EngineSpec named after its key; the job_submit engine enum comes from it",
-          jobs.ENGINES == tuple(specs) == ("claude", "gpt") and frozen
+    check("ENGINE_SPECS is the single definition: ENGINES == tuple(ENGINE_SPECS) == ('claude', 'gpt', 'agy'), each "
+          "entry a frozen EngineSpec named after its key; the job_submit engine enum comes from it",
+          jobs.ENGINES == tuple(specs) == ("claude", "gpt", "agy") and frozen
           and all(isinstance(spec, jobs.EngineSpec) and spec.name == name for name, spec in specs.items())
-          and jobs.ENGINE_PROPERTY.get("enum") == ["claude", "gpt"], (jobs.ENGINES, frozen))
+          and jobs.ENGINE_PROPERTY.get("enum") == ["claude", "gpt", "agy"], (jobs.ENGINES, frozen))
     check("EngineSpec claude: Claude Code / MCP_CLAUDE_PATH / tested version, claude_executable + claude_argv + "
           "parse_cli_output, no progress, preambles (dummy edit, direct edit, direct research), edit + research, "
           "session preassign, auto-start by default, reports models, no usage-limit marker, its own env names",
@@ -3078,7 +3078,7 @@ def check_engine_specs(tmp: Path, managers: List[jobs.JobManager]) -> None:
           and only.launchers == {"claude": never_c} and not only.multi_engine and not only.gpt_enabled,
           (old.auto_start_engines, new.auto_start_engines, plain.auto_start_engines))
     refused: List[bool] = []
-    for kw in ({"launchers": {"agy": never_g}}, {"gpt_launcher": never_g, "launchers": {"gpt": NeverLauncher()}},
+    for kw in ({"launchers": {"nope": never_g}}, {"gpt_launcher": never_g, "launchers": {"gpt": NeverLauncher()}},
                {"auto_start_engines": {"claude", "nope"}}):
         try:
             jobs.JobManager(never_c, root=tmp / "spec-bad", **kw)  # type: ignore[arg-type]
@@ -3265,6 +3265,578 @@ def _check_fake_engine(tmp: Path, managers: List[jobs.JobManager], fake_exe: Pat
     a.shutdown(timeout=30)
 
 
+# ---------------------------------------------------------------------------
+# 第 3 エンジン agy (Antigravity CLI)
+# ---------------------------------------------------------------------------
+
+# 偽 agy。本番の agy_argv() の引数を受け取り (session_launcher)、agy --output-format json と同じ形の 1 個の JSON を出す。
+# response には受け取った argv と stdin を入れる。--conversation があればその ID を conversation_id として返す。
+# stdin のキーワード: EDIT (--mode accept-edits のときだけ notes.txt を書き換える) / AGYERROR (status ERROR、exit 0) /
+# AGYEXIT (status SUCCESS、exit 2) / NOCONV (--conversation 付きなら会話が見つからない: status ERROR、exit 1)
+FAKE_SESSION_AGY = r'''
+import json, os, sys, uuid
+args = sys.argv[1:]
+text = sys.stdin.buffer.read().decode("utf-8")
+def opt(name):
+    return args[args.index(name) + 1] if name in args[:-1] else None
+conversation = opt("--conversation") or str(uuid.uuid4())
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+if "NOCONV" in text and opt("--conversation"):
+    emit({"conversation_id": None, "status": "ERROR", "response": "",
+          "error": "conversation not found: " + opt("--conversation")})
+    sys.exit(1)
+if "EDIT" in text and opt("--mode") == "accept-edits":
+    with open("notes.txt", "a", encoding="utf-8", newline="\n") as f:
+        f.write("edited by fake agy\n")
+if "AGYERROR" in text:
+    emit({"conversation_id": conversation, "status": "ERROR", "response": "partial answer",
+          "error": "model overloaded", "duration_seconds": 0.5, "num_turns": 1, "usage": {}})
+    sys.exit(0)
+if "AGYEXIT" in text:
+    emit({"conversation_id": conversation, "status": "SUCCESS", "response": "done anyway", "error": "",
+          "duration_seconds": 0.5, "num_turns": 1, "usage": {}})
+    sys.exit(2)
+emit({"conversation_id": conversation, "status": "SUCCESS", "response": json.dumps({"argv": args, "stdin": text}),
+      "error": "", "duration_seconds": 0.25, "num_turns": 2, "usage": {"input_tokens": 1}})
+'''
+
+
+def check_agy_static(tmp: Path) -> None:
+    """agy の定数・argv・出力の解釈・EngineSpec・モデル表・tools/list・実行ファイルの探索・起動前チェック。
+    実際の Antigravity CLI は起動しない。"""
+    s = jobs.ENGINE_SPECS.get("agy")
+    check("agy constants: ENGINE_AGY 'agy', default model gemini-4-neon / effort high for edit and research, "
+          "MCP_AGY_PATH",
+          jobs.ENGINE_AGY == "agy" and jobs.AGY_MODEL == "gemini-4-neon" and jobs.AGY_EFFORT == "high"
+          and jobs.ENV_AGY_PATH == "MCP_AGY_PATH"
+          and jobs.default_model_effort("agy", "edit") == ("gemini-4-neon", "high")
+          and jobs.default_model_effort("agy", "research") == ("gemini-4-neon", "high"))
+    check("EngineSpec agy: Antigravity CLI / MCP_AGY_PATH, agy_executable + agy_argv + parse_agy_output, no progress, "
+          "preambles (dummy edit, direct edit, direct research = AGY_RESEARCH_PREAMBLE), edit + research, session "
+          "reported, approval by default, no model reports, no usage-limit marker, no extra env names",
+          s is not None and s.label == "Antigravity CLI" and s.path_env == "MCP_AGY_PATH"
+          and s.expected_version == jobs.AGY_EXPECTED_VERSION and s.locate is jobs.agy_executable
+          and s.argv is jobs.agy_argv and s.parse_output is jobs.parse_agy_output and s.parse_progress is None
+          and s.preamble(False, "edit") == jobs.WORKER_PREAMBLE and s.preamble(True, "edit") == jobs.DIRECT_PREAMBLE
+          and s.preamble(True, "research") == jobs.AGY_RESEARCH_PREAMBLE and s.preamble(False, "research") is None
+          and s.tasks == frozenset({"edit", "research"}) and s.session == jobs.SESSION_REPORTED
+          and s.approval_default is True and s.reports_models is False and s.usage_limit_marker is None
+          and s.env_allow == (), s)
+
+    # --- argv -----------------------------------------------------------------------------------------
+    sid = str(uuid.uuid4())
+    common = ["--print", "--input-format", "text", "--output-format", "json", "--disable-slash-commands"]
+    edit = jobs.agy_argv("agy.exe", "edit", None, False)
+    research = jobs.agy_argv("agy.exe", "research", None, False)
+    chosen = jobs.agy_argv("agy.exe", "edit", sid, False, "gemini-3.5-pro", "low")
+    resumed = jobs.agy_argv("agy.exe", "research", sid, True)
+    check("agy_argv edit: agy.exe --print --input-format text --output-format json --disable-slash-commands "
+          "--mode accept-edits --sandbox --model gemini-4-neon --effort high (no --conversation)",
+          edit == ["agy.exe", *common, "--mode", "accept-edits", "--sandbox", "--model", "gemini-4-neon",
+                   "--effort", "high"], edit)
+    check("agy_argv research: --mode plan (no accept-edits, no --sandbox); given model / effort used; a new job "
+          "ignores session_id; resume -> --conversation <id> at the end",
+          research == ["agy.exe", *common, "--mode", "plan", "--model", "gemini-4-neon", "--effort", "high"]
+          and opt(chosen, "--model") == "gemini-3.5-pro" and opt(chosen, "--effort") == "low"
+          and "--conversation" not in chosen and "--conversation" not in edit
+          and resumed == ["agy.exe", *common, "--mode", "plan", "--model", "gemini-4-neon", "--effort", "high",
+                          "--conversation", sid], (research, chosen, resumed))
+
+    def failure(fn: Callable[[], Any]) -> Optional[str]:
+        try:
+            fn()
+        except jobs.JobFailure as exc:
+            return str(exc.args[0]) if exc.args else "?"
+        return None
+
+    refusals = [
+        failure(lambda: jobs.agy_argv("agy.exe", "edit", None, False, "--sandbox", None)),
+        failure(lambda: jobs.agy_argv("agy.exe", "edit", None, False, None, "ultra")),
+        failure(lambda: jobs.agy_argv("agy.exe", "edit", "x; --yolo", True)),
+        failure(lambda: jobs.agy_argv("agy.exe", "edit", None, True)),
+        failure(lambda: jobs.agy_argv("agy.exe", "review", None, False)),
+    ]
+    check("agy_argv refuses a bad model / effort / conversation id / missing id on resume / mode before launch",
+          refusals == ["model_invalid", "effort_invalid", "resume_failed", "resume_failed", "mode_unavailable"],
+          refusals)
+
+    # --- parse_agy_output ------------------------------------------------------------------------------
+    conv = "0f6c3c1e-8a4b-4d2e-9b1a-2c3d4e5f6a7b"
+
+    def agy_out(**fields: Any) -> bytes:
+        return json.dumps(fields).encode("ascii")
+
+    ok = jobs.parse_agy_output(agy_out(conversation_id=conv, status="SUCCESS", response="done", error="",
+                                       duration_seconds=7.16, num_turns=1, usage={"input_tokens": 10}))
+    check("parse_agy_output: status SUCCESS -> success report (response as result, conversation_id as session_id, "
+          "duration_seconds -> duration_ms, no models)",
+          ok == {"subtype": "success", "is_error": False, "num_turns": 1, "duration_ms": 7160, "models_used": [],
+                 "result": "done", "session_id": conv}, ok)
+    failed = jobs.parse_agy_output(agy_out(conversation_id=conv, status="ERROR", response="", error="quota exceeded"))
+    no_error = jobs.parse_agy_output(agy_out(status="CANCELLED", response="half way"))
+    no_status = jobs.parse_agy_output(agy_out(response="x"))
+    check("parse_agy_output: a status other than SUCCESS is an error; the error text (or the status) is added to "
+          "the result",
+          failed is not None and failed["is_error"] and failed["subtype"] == "error"
+          and failed["result"] == "[Antigravity error] quota exceeded" and failed["session_id"] == conv
+          and no_error is not None and no_error["is_error"] and no_error["subtype"] == "cancelled"
+          and no_error["result"] == "half way\n\n[Antigravity error] status CANCELLED"
+          and no_status is not None and no_status["is_error"] and no_status["subtype"] == "error"
+          and no_status["result"].endswith("[Antigravity error] no status reported"), (failed, no_error, no_status))
+    odd = jobs.parse_agy_output(agy_out(conversation_id="--remote x", status="SUCCESS", response="r",
+                                        duration_seconds=True, num_turns="2"))
+    banner = jobs.parse_agy_output(b"warning: update available\n" + agy_out(conversation_id=conv, status="SUCCESS",
+                                                                             response="after banner"))
+    bom = jobs.parse_agy_output(b"\xef\xbb\xbf" + agy_out(status="SUCCESS", response="bom"))
+    check("parse_agy_output: a non-UUID conversation_id is not used; bool / string numbers are dropped; a leading "
+          "non-JSON line and a UTF-8 BOM are tolerated",
+          odd is not None and odd["session_id"] is None and odd["duration_ms"] is None and odd["num_turns"] is None
+          and not odd["is_error"] and banner is not None and banner["result"] == "after banner"
+          and banner["session_id"] == conv and bom is not None and bom["result"] == "bom", (odd, banner, bom))
+    check("parse_agy_output: not JSON / not an object / undecodable -> None (cli_output_invalid); "
+          "parse_worker_output('agy') uses it",
+          jobs.parse_agy_output(b"plain text\n") is None and jobs.parse_agy_output(b"[1, 2]") is None
+          and jobs.parse_agy_output(b"\xff\xfe") is None and jobs.parse_agy_output(b"") is None
+          and (jobs.parse_worker_output("agy", agy_out(status="SUCCESS", response="via spec")) or {}).get("result")
+          == "via spec")
+
+    # --- モデル表 --------------------------------------------------------------------------------------
+    table = jobs.load_models(tmp / "agy-models-absent.json")
+    resolved = {(engine, name): jobs.resolve_model(engine, name, table) for engine, name in (
+        ("agy", "NEON"), ("agy", "pro"), ("agy", "gemini-5-ultra"), ("claude", "neon"), ("gpt", "gemini-3.5-pro"),
+        ("agy", "opus"), ("agy", "sol"))}
+    check("built-in model table agy: gemini-4-neon (neon), gemini-3.5-pro (pro); defaults edit / research "
+          "gemini-4-neon / high; aliases resolve, other engines' names are refused both ways, new ids pass",
+          table.get("agy") == {"models": {"gemini-4-neon": ["neon"], "gemini-3.5-pro": ["pro"]},
+                               "defaults": {"edit": ("gemini-4-neon", "high"), "research": ("gemini-4-neon", "high")}}
+          and resolved == {("agy", "NEON"): ("gemini-4-neon", None), ("agy", "pro"): ("gemini-3.5-pro", None),
+                           ("agy", "gemini-5-ultra"): ("gemini-5-ultra", None),
+                           ("claude", "neon"): ("gemini-4-neon", "agy"), ("gpt", "gemini-3.5-pro"): ("gemini-3.5-pro", "agy"),
+                           ("agy", "opus"): ("claude-opus-5-5", "claude"), ("agy", "sol"): ("gpt-6.1-sol", "gpt")},
+          (table.get("agy"), resolved))
+    example = jobs.BASE_DIR / "models.example.json"
+    try:
+        parsed: Any = jobs.parse_models(example.read_bytes())
+    except (OSError, jobs.ModelsFileError) as exc:
+        parsed = exc
+    check("models.example.json parses (defaults as [\"<id or alias>\", \"<effort>\"]), has an agy section and equals "
+          "the built-in table",
+          isinstance(parsed, dict) and parsed == jobs.BUILTIN_MODELS
+          and "agy" in json.loads(example.read_text(encoding="utf-8"))["engines"], parsed)
+    custom = jobs.parse_models(json.dumps({"version": 1, "engines": {"agy": {
+        "models": {"gemini-5-ultra": ["ultra"], "gemini-4-neon": ["neon"]},
+        "defaults": {"research": ["ultra", "max"]}}}}).encode())
+    check("models.json can override the agy section (research default given as an alias; edit stays built-in)",
+          custom["agy"]["defaults"] == {"edit": ("gemini-4-neon", "high"), "research": ("gemini-5-ultra", "max")}
+          and list(custom["agy"]["models"]) == ["gemini-5-ultra", "gemini-4-neon"], custom["agy"])
+
+    # --- tools/list: engine の enum は有効なエンジンだけ ------------------------------------------------------
+    plain = {t["name"]: t for t in jobs.job_tools(True)}
+    gpt_only = {t["name"]: t for t in jobs.job_tools(True, gpt=True)}
+    agy_only = {t["name"]: t for t in jobs.job_tools(True, agy=True)}
+    both = {t["name"]: t for t in jobs.job_tools(True, gpt=True, agy=True)}
+    agy_auto = {t["name"]: t for t in jobs.job_tools(True, agy=True, agy_auto_start=True)}
+    both_gpt_auto = {t["name"]: t for t in jobs.job_tools(True, gpt=True, gpt_auto_start=True, agy=True)}
+    dummy_agy = {t["name"]: t for t in jobs.job_tools(False, agy=True)}
+
+    def engine_prop(tools: Dict[str, Any]) -> Dict[str, Any]:
+        return tools["job_submit"]["inputSchema"]["properties"].get("engine") or {}
+
+    def submit_desc(tools: Dict[str, Any]) -> str:
+        return str(tools["job_submit"]["description"])
+
+    check("job_submit engine enum lists only the enabled engines in ENGINE_SPECS order: none without others, "
+          "[claude, gpt], [claude, agy], [claude, gpt, agy]; dummy mode with agy: instruction + engine",
+          "engine" not in plain["job_submit"]["inputSchema"]["properties"]
+          and engine_prop(gpt_only).get("enum") == ["claude", "gpt"]
+          and engine_prop(agy_only).get("enum") == ["claude", "agy"]
+          and engine_prop(both).get("enum") == ["claude", "gpt", "agy"]
+          and set(dummy_agy["job_submit"]["inputSchema"]["properties"]) == {"instruction", "engine"}
+          and engine_prop(dummy_agy).get("enum") == ["claude", "agy"] and engine_prop(dummy_agy).get("default") == "claude"
+          and jobs.job_tools(False) is jobs.JOB_TOOLS,
+          [engine_prop(t).get("enum") for t in (gpt_only, agy_only, both, dummy_agy)])
+    check("engine descriptions follow the enabled engines: agy only mentions the Antigravity CLI and not gpt (no "
+          "'gpt' research default); gpt only does not mention agy",
+          "Antigravity" in engine_prop(agy_only).get("description", "")
+          and "'gpt'" not in engine_prop(agy_only).get("description", "")
+          and "'agy'" not in engine_prop(gpt_only).get("description", "")
+          and "'gpt' for mode 'research'" in engine_prop(gpt_only).get("description", "")
+          and "'agy'" not in submit_desc(gpt_only) and "agy edit" not in submit_desc(gpt_only)
+          and "engine: claude or agy" in submit_desc(agy_only) and "engine: claude, gpt or agy" in submit_desc(both),
+          (engine_prop(agy_only), submit_desc(agy_only)))
+    agy_props = agy_only["job_submit"]["inputSchema"]["properties"]
+    check("with agy: the defaults (agy edit / research gemini-4-neon / high) appear in job_submit / model / effort, "
+          "mode 'research' mentions plan mode; describe_defaults(agy=True) lists them",
+          "agy edit gemini-4-neon / high" in submit_desc(agy_only)
+          and "agy research gemini-4-neon / high" in agy_props["model"]["description"]
+          and "agy edit gemini-4-neon / high" in agy_props["effort"]["description"]
+          and "plan mode" in agy_props["mode"]["description"]
+          and jobs.describe_defaults(False, agy=True) == ("claude edit claude-opus-5-5 / xhigh, claude research "
+                                                         "claude-fable-5-2 / high, agy edit gemini-4-neon / high, "
+                                                         "agy research gemini-4-neon / high")
+          and "agy" not in jobs.describe_defaults(True), jobs.describe_defaults(False, agy=True))
+    check("direct mode: agy jobs are described as waiting for approval unless agy_auto_start; with gpt too, both "
+          "engines are named (and only agy when GPT starts automatically)",
+          "Exception: jobs with engine 'agy' do not start automatically" in submit_desc(agy_only)
+          and "Exception" not in submit_desc(agy_auto)
+          and "Exception: jobs with engine 'gpt' or 'agy'" in submit_desc(both)
+          and "Exception: jobs with engine 'agy' do not" in submit_desc(both_gpt_auto),
+          (submit_desc(agy_only)[-400:], submit_desc(both)[-400:]))
+
+    # --- agy_executable: MCP_AGY_PATH → PATH 上の agy (.exe 優先) ----------------------------------------------
+    root = tmp / "agy-lookup"
+    path_exe = root / "path-exe"
+    path_exe.mkdir(parents=True)
+    (path_exe / "agy.exe").write_bytes(b"on PATH\n")
+    path_cmd = root / "path-cmd"
+    path_cmd.mkdir()
+    (path_cmd / "agy.cmd").write_bytes(b"@echo off\r\n")
+    empty_path = root / "path-empty"
+    empty_path.mkdir()
+    custom_exe = root / "custom" / "agy.exe"
+
+    def lookup(**env: Optional[str]) -> Any:
+        with patched_env(**env):
+            try:
+                return jobs.agy_executable()
+            except jobs.JobSetupError as exc:
+                return exc
+
+    explicit = lookup(MCP_AGY_PATH=f' "{custom_exe}" ', PATH=str(path_exe))
+    relative = lookup(MCP_AGY_PATH=r"bin\agy.exe", PATH=str(path_exe))
+    by_path = lookup(MCP_AGY_PATH=None, PATH=os.pathsep.join([str(path_cmd), str(path_exe)]))
+    cmd_only = lookup(MCP_AGY_PATH=None, PATH=str(path_cmd))
+    nothing = lookup(MCP_AGY_PATH=None, PATH=str(empty_path))
+    check("agy_executable: MCP_AGY_PATH (absolute; quotes / spaces stripped) wins, a relative one is refused; "
+          "otherwise agy.exe on PATH (preferred over an earlier agy.cmd), the .cmd when it is the only one; "
+          "nothing found -> JobSetupError naming MCP_AGY_PATH",
+          explicit == custom_exe and isinstance(relative, jobs.JobSetupError) and "MCP_AGY_PATH" in str(relative)
+          and by_path == path_exe / "agy.exe" and cmd_only == path_cmd / "agy.cmd"
+          and isinstance(nothing, jobs.JobSetupError) and "MCP_AGY_PATH" in str(nothing),
+          (explicit, relative, by_path, cmd_only, nothing))
+
+    # --- check_agy_environment (subprocess.run だけ差し替える。実際の CLI は起動しない) ---------------------------
+    fake_exe = root / "bin" / "agy.exe"
+    fake_exe.parent.mkdir()
+    fake_exe.write_bytes(b"stand-in for the Antigravity CLI (never executed)\n")
+    calls: List[List[str]] = []
+
+    def fake_run(argv: Any, **kwargs: Any) -> Any:
+        calls.append([str(a) for a in argv])
+        return subprocess.CompletedProcess(argv, 0, b"agy 1.4.2\n", b"")
+
+    stub = types.SimpleNamespace(run=fake_run, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+                                 TimeoutExpired=subprocess.TimeoutExpired)
+    log = io.StringIO()
+    with patched_env(MCP_AGY_PATH=str(fake_exe), CODEX_HOME="codex-home", CLAUDE_CONFIG_DIR="claude-config"):
+        real = jobs.subprocess
+        jobs.subprocess = stub  # type: ignore[assignment]
+        try:
+            with contextlib.redirect_stderr(log):
+                checked: Any = jobs.check_agy_environment()
+        except jobs.JobSetupError as exc:
+            checked = exc
+        finally:
+            jobs.subprocess = real  # type: ignore[assignment]
+    ok_launcher = isinstance(checked, jobs.SubprocessLauncher)
+    check("check_agy_environment: MCP_AGY_PATH -> '<exe> --version' (an untested version only warns) -> launcher "
+          "with the exe's SHA-256, default argv = new edit job, env without other engines' names or MCP_*; "
+          "build_argv resumes with --conversation",
+          ok_launcher and calls[-1:] == [[str(fake_exe), "--version"]] and checked.version == "1.4.2"
+          and "warning" in log.getvalue() and "Antigravity CLI" in log.getvalue()
+          and checked.expected_sha256 == hashlib.sha256(fake_exe.read_bytes()).hexdigest()
+          and checked.argv == [str(fake_exe), *edit[1:]]
+          and "CODEX_HOME" not in checked.env and "CLAUDE_CONFIG_DIR" not in checked.env
+          and not any(k.startswith("MCP_") for k in checked.env)
+          and checked.build_argv("edit", sid, True) == [str(fake_exe), *edit[1:], "--conversation", sid],
+          checked if not ok_launcher else (calls[-1:], checked.argv, sorted(checked.env)))
+
+
+def check_agy_config(tmp: Path) -> None:
+    """MCP_AGY_ENABLED / MCP_AGY_AUTO_START / MCP_AGY_PATH の設定検査と、start-public.ps1 / autostart.ps1 の
+    -EnableAgy / -AgyAutoStart (-AgyAutoStart は -EnableAgy が必須)。"""
+    import public_server as ps
+    from public_setup import make_scrypt_hash
+
+    ws = tmp / "agy-config-ws"
+    ws.mkdir()
+    env = {
+        ps.ENV_BASE_URL: "https://bridge.selftest.invalid", ps.ENV_CLIENT_ID: "selftest-client",
+        ps.ENV_CLIENT_SECRET_SHA256: hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest(),
+        ps.ENV_REDIRECT_URIS: "https://oauth-redirect.googleusercontent.com/r/selftest-dummy-id",
+        ps.ENV_PASSWORD: make_scrypt_hash(secrets.token_urlsafe(16), n=2**14),
+    }
+    off, _ = ps.load_config({**env, ps.ENV_JOBS: "1"})
+    on, _ = ps.load_config({**env, ps.ENV_JOBS: "1", ps.ENV_AGY: "1"})
+    _, errs_nojobs = ps.load_config({**env, ps.ENV_AGY: "1"})
+    _, errs_bad = ps.load_config({**env, ps.ENV_JOBS: "1", ps.ENV_AGY: "yes"})
+    check("MCP_AGY_ENABLED: unset -> off, 1 with jobs -> on, 1 without jobs / other values -> config error",
+          ps.ENV_AGY == "MCP_AGY_ENABLED" and off is not None and not off.agy_enabled
+          and on is not None and on.agy_enabled and not on.agy_auto_start
+          and any(e.startswith(ps.ENV_AGY + ":") for e in errs_nojobs)
+          and any(e.startswith(ps.ENV_AGY + ":") for e in errs_bad), (errs_nojobs, errs_bad))
+    auto, errs_auto = ps.load_config({**env, ps.ENV_WORKSPACE: str(ws), ps.ENV_AGY: "1", ps.ENV_AGY_AUTO: "1"})
+    _, errs_auto_nows = ps.load_config({**env, ps.ENV_JOBS: "1", ps.ENV_AGY: "1", ps.ENV_AGY_AUTO: "1"})
+    _, errs_auto_noagy = ps.load_config({**env, ps.ENV_WORKSPACE: str(ws), ps.ENV_AGY_AUTO: "1"})
+    _, errs_auto_bad = ps.load_config({**env, ps.ENV_WORKSPACE: str(ws), ps.ENV_AGY: "1", ps.ENV_AGY_AUTO: "on"})
+    check("MCP_AGY_AUTO_START=1 needs MCP_AGY_ENABLED=1 and a workspace (otherwise config error); with both -> "
+          "agy_auto_start",
+          ps.ENV_AGY_AUTO == "MCP_AGY_AUTO_START" and auto is not None and auto.agy_auto_start and not errs_auto
+          and any(e.startswith(ps.ENV_AGY_AUTO) for e in errs_auto_nows)
+          and any(e.startswith(ps.ENV_AGY_AUTO) for e in errs_auto_noagy)
+          and any(e.startswith(ps.ENV_AGY_AUTO) for e in errs_auto_bad), (errs_auto, errs_auto_nows, errs_auto_noagy))
+    absolute, _ = ps.load_config({**env, ps.ENV_JOBS: "1", ps.ENV_AGY: "1", ps.ENV_AGY_PATH: str(tmp / "agy.exe")})
+    _, errs_rel = ps.load_config({**env, ps.ENV_JOBS: "1", ps.ENV_AGY: "1", ps.ENV_AGY_PATH: r"bin\agy.exe"})
+    unused, _ = ps.load_config({**env, ps.ENV_JOBS: "1", ps.ENV_AGY_PATH: r"bin\agy.exe"})
+    check("MCP_AGY_PATH: an absolute path is accepted, a relative one is a config error when agy is enabled (not "
+          "shown; ignored while agy is off)",
+          ps.ENV_AGY_PATH == "MCP_AGY_PATH" and absolute is not None and absolute.agy_enabled
+          and any(e.startswith(ps.ENV_AGY_PATH + ":") and "bin" not in e for e in errs_rel) and unused is not None,
+          errs_rel)
+
+    # --- PowerShell スクリプト (内容と、-AgyAutoStart だけを渡したときの拒否。どちらも何も登録・起動しない) ---------
+    start_ps = (jobs.BASE_DIR / "start-public.ps1").read_text(encoding="utf-8-sig")
+    auto_ps = (jobs.BASE_DIR / "autostart.ps1").read_text(encoding="utf-8-sig")
+    check("start-public.ps1: [switch] $EnableAgy / $AgyAutoStart -> MCP_AGY_ENABLED / MCP_AGY_AUTO_START (saved and "
+          "restored like the other MCP_* names); -EnableAgy also enables jobs; -AgyAutoStart requires -EnableAgy",
+          "[switch] $EnableAgy" in start_ps and "[switch] $AgyAutoStart" in start_ps
+          and re.search(r"MCP_AGY_ENABLED\s*=\s*\$agyFlag", start_ps) is not None
+          and re.search(r"MCP_AGY_AUTO_START\s*=\s*\$agyAutoFlag", start_ps) is not None
+          and "'MCP_AGY_ENABLED', 'MCP_AGY_AUTO_START'" in start_ps and "-or $EnableAgy)" in start_ps
+          and "if ($AgyAutoStart -and -not $EnableAgy)" in start_ps and "MCP_AGY_PATH" in start_ps)
+    check("autostart.ps1: [switch] $EnableAgy / $AgyAutoStart (-Install only) are passed to the task; "
+          "-AgyAutoStart requires -EnableAgy",
+          "[switch] $EnableAgy" in auto_ps and "[switch] $AgyAutoStart" in auto_ps
+          and "$switchArgs += '-EnableAgy '" in auto_ps and "$switchArgs += '-AgyAutoStart '" in auto_ps
+          and "if ($AgyAutoStart -and -not $EnableAgy)" in auto_ps and "$EnableAgy -or $AgyAutoStart" in auto_ps)
+    powershell = str(Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0"
+                     / "powershell.exe")
+
+    def run_ps(script: str, *args: str) -> Tuple[Optional[int], str]:
+        try:
+            result = subprocess.run(
+                [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                 str(jobs.BASE_DIR / script), *args],
+                cwd=str(tmp), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                timeout=120, creationflags=jobs.CREATE_NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, repr(exc)
+        return result.returncode, result.stdout.decode("utf-8", "replace")
+
+    # どちらも最初の引数検査で止まる (タスクの登録・設定の復号・サーバの起動はしない)
+    auto_code, auto_out = run_ps("autostart.ps1", "-Install", "-WorkspaceRoot", str(ws), "-AgyAutoStart")
+    status_code, status_out = run_ps("autostart.ps1", "-Status", "-EnableAgy")
+    start_code, start_out = run_ps("start-public.ps1", "-WorkspaceRoot", str(ws), "-AgyAutoStart")
+    check("AgyAutoStart without EnableAgy is refused before anything happens: autostart.ps1 -Install ... "
+          "-AgyAutoStart -> exit 2; autostart.ps1 -Status -EnableAgy -> exit 2 (-Install only); start-public.ps1 "
+          "-AgyAutoStart -> error",
+          auto_code == 2 and "-AgyAutoStart requires -EnableAgy" in auto_out
+          and status_code == 2 and "can only be used with -Install" in status_out
+          and start_code not in (None, 0) and "-AgyAutoStart requires -EnableAgy" in start_out,
+          (auto_code, auto_out[-300:], status_code, status_out[-300:], start_code, start_out[-300:]))
+
+
+def check_agy_jobs(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    """直接編集モードで agy のジョブを動かす (偽 agy が本番の agy_argv() の引数を受け取る): submit(engine="agy")・
+    承認 (approval_default)・agy_auto_start・研究 (plan)・continue_from (--conversation <id>)・resume 失敗・
+    エラー報告・handoff・model_list・公開サーバの tools/list / instructions / ログイン画面。"""
+    import public_server as ps
+    from public_setup import make_scrypt_hash
+
+    fake_agy = tmp / "fake_session_agy.py"
+    fake_agy.write_text(FAKE_SESSION_AGY, encoding="utf-8")
+    fake_claude = tmp / "agy_fake_claude.py"
+    fake_claude.write_text(FAKE_SESSION_CLAUDE, encoding="utf-8")
+    claude = session_launcher(fake_claude, jobs.claude_argv)
+    agy = session_launcher(fake_agy, jobs.agy_argv)
+
+    def new_manager(name: str, **kw: Any) -> Tuple[jobs.JobManager, Path]:
+        ws = tmp / f"{name}-ws"
+        ws.mkdir()
+        (ws / "notes.txt").write_text("start\n", encoding="utf-8")
+        jm = jobs.JobManager(claude, root=tmp / name, poll_interval=0.05,
+                             workspace_root=workspace.check_root(str(ws)), launchers={"agy": agy},
+                             models_path=tmp / "models-absent.json", **kw)
+        jm.prepare()
+        managers.append(jm)  # 最後に shutdown してロックを解放する
+        jm.start()
+        return jm, ws
+
+    def send(jm: jobs.JobManager, **args: Any) -> Tuple[str, bool, Dict[str, Any]]:
+        payload, is_error = tool(jm, "job_submit", args)
+        return str(payload.get("job_id") or ""), is_error, payload
+
+    def finished(jm: jobs.JobManager, job_id: str) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
+        info = wait_for(jm, job_id, jobs.TERMINAL)
+        call = worker_call(info)
+        return info, call, [str(a) for a in (call.get("argv") or [])]
+
+    common = ["--print", "--input-format", "text", "--output-format", "json", "--disable-slash-commands"]
+
+    # --- 既定 (approval_default=True): 直接編集モードでも承認待ち ---------------------------------------------------
+    a, ws_a = new_manager("agy-approval")
+    instruction = "EDIT notes.txt for agy"
+    ja, erra, pa = send(a, instruction=instruction, engine="agy")
+    time.sleep(0.3)
+    waiting = get(a, ja)
+    check("submit(engine='agy') in direct mode without agy_auto_start: pending, waits for local approval (message "
+          "names engine 'agy'); defaults gemini-4-neon / high; agy enabled, auto-start only claude",
+          not erra and pa.get("engine") == "agy" and pa.get("mode") == "edit" and pa.get("model") == "gemini-4-neon"
+          and pa.get("effort") == "high" and waiting.get("state") == "pending" and bool(waiting.get("expires_at"))
+          and "engine 'agy'" in str(pa.get("message")) and "approv" in str(pa.get("message"))
+          and a.agy_enabled and not a.agy_auto_start and a.auto_start_engines == frozenset({"claude"})
+          and not a.gpt_enabled and "engine" in (a.tool_arguments("job_submit") or (set(), set()))[1],
+          (pa, waiting.get("state")))
+    decide(a, ja)
+    info_a, call_a, argv_a = finished(a, ja)
+    rec_a = jobs.read_json(a.root / ja / "job.json") or {} if ja else {}
+    sid_a = jobs.valid_session_id(rec_a.get("session_id"))
+    check("approved agy edit job: argv = agy_argv (accept-edits + --sandbox, gemini-4-neon / high, no "
+          "--conversation), stdin = direct preamble + instruction, the edit shows in the diff, report from "
+          "parse_agy_output, conversation_id recorded as the session (resumable)",
+          info_a.get("state") == "succeeded" and info_a.get("engine") == "agy"
+          and argv_a == [*common, "--mode", "accept-edits", "--sandbox", "--model", "gemini-4-neon", "--effort", "high"]
+          and call_a.get("stdin") == jobs.DIRECT_PREAMBLE + instruction
+          and {"path": "notes.txt", "status": "modified"} in (info_a.get("changes") or [])
+          and "edited by fake agy" in str(info_a.get("diff"))
+          and (info_a.get("report") or {}).get("num_turns") == 2
+          and (info_a.get("report") or {}).get("duration_ms") == 250
+          and (info_a.get("report") or {}).get("models_used") == []
+          and sid_a is not None and info_a.get("resumable") is True and "warnings" not in info_a,
+          (info_a.get("state"), info_a.get("reason"), argv_a, rec_a.get("session_id")))
+
+    # continue_from (同じエンジン) -> --conversation <conversation_id>
+    jb, errb, pb = send(a, instruction="EDIT follow-up for agy", continue_from=ja)
+    decide(a, jb)
+    info_b, _, argv_b = finished(a, jb)
+    rec_b = jobs.read_json(a.root / jb / "job.json") or {} if jb else {}
+    check("continue_from an agy job (engine / mode inherited) -> resume: argv ends with --conversation <the recorded "
+          "conversation_id>; the same id stays recorded",
+          not errb and pb.get("engine") == "agy" and pb.get("mode") == "edit" and pb.get("continuation") == "resume"
+          and info_b.get("state") == "succeeded" and sid_a is not None and argv_b[-2:] == ["--conversation", sid_a]
+          and argv_b.count("--conversation") == 1 and rec_b.get("session_id") == sid_a,
+          (pb, info_b.get("state"), info_b.get("reason"), argv_b))
+
+    # Python API の submit(engine="agy", mode="research") -> --mode plan (書き込みなし)
+    before = (ws_a / "notes.txt").read_bytes()
+    res = a.submit("EDIT INVESTIGATE notes.txt", engine="agy", mode="research")
+    pc = json.loads(res["content"][0]["text"])
+    jc = str(pc.get("job_id") or "")
+    decide(a, jc)
+    info_c, call_c, argv_c = finished(a, jc)
+    check("JobManager.submit(engine='agy', mode='research'): --mode plan without --sandbox / accept-edits, agy "
+          "research preamble, no diff, the workspace is unchanged, the note names the Antigravity CLI",
+          not res.get("isError") and pc.get("engine") == "agy" and pc.get("mode") == "research"
+          and info_c.get("state") == "succeeded"
+          and argv_c == [*common, "--mode", "plan", "--model", "gemini-4-neon", "--effort", "high"]
+          and call_c.get("stdin") == jobs.AGY_RESEARCH_PREAMBLE + "EDIT INVESTIGATE notes.txt"
+          and "diff" not in info_c and "changes" not in info_c and (ws_a / "notes.txt").read_bytes() == before
+          and "Antigravity CLI" in str(info_c.get("note")),
+          (pc, info_c.get("state"), info_c.get("reason"), argv_c))
+
+    # --- agy_auto_start=True (MCP_AGY_AUTO_START=1): 承認なしで自動開始 --------------------------------------------
+    b, ws_b = new_manager("agy-auto", agy_auto_start=True)
+    jx, errx, px = send(b, instruction="EDIT auto agy", engine="agy", model="neon", effort="medium")
+    info_x, _, argv_x = finished(b, jx)
+    check("agy_auto_start=True: auto_start_engines {claude, agy}; an agy job starts without approval (no expiry), "
+          "alias neon -> gemini-4-neon, effort medium",
+          b.agy_auto_start and b.auto_start_engines == frozenset({"claude", "agy"}) and not errx
+          and "starts automatically" in str(px.get("message")) and px.get("expires_at") is None
+          and px.get("model") == "gemini-4-neon" and info_x.get("state") == "succeeded"
+          and opt(argv_x, "--model") == "gemini-4-neon" and opt(argv_x, "--effort") == "medium",
+          (px, info_x.get("state"), info_x.get("reason"), argv_x))
+    jy, _, py = send(b, instruction="AGYERROR please", engine="agy", model="pro")
+    info_y, _, _ = finished(b, jy)
+    jz, _, _ = send(b, instruction="AGYEXIT please", engine="agy")
+    info_z, _, _ = finished(b, jz)
+    check("agy status != SUCCESS (exit 0) -> failed cli_reported_error with the error text in the report; status "
+          "SUCCESS but exit != 0 -> failed cli_failed; model alias 'pro' -> gemini-3.5-pro",
+          py.get("model") == "gemini-3.5-pro" and info_y.get("state") == "failed"
+          and info_y.get("reason") == "cli_reported_error"
+          and "[Antigravity error] model overloaded" in str((info_y.get("report") or {}).get("result"))
+          and (info_y.get("report") or {}).get("is_error") is True
+          and info_z.get("state") == "failed" and info_z.get("reason") == "cli_failed",
+          (info_y.get("state"), info_y.get("reason"), info_z.get("state"), info_z.get("reason")))
+    jr, _, pr = send(b, instruction="NOCONV continue", continue_from=jx)
+    info_r, _, _ = finished(b, jr)
+    rec_r = jobs.read_json(b.root / jr / "job.json") or {} if jr else {}
+    check("resuming an agy conversation that the CLI cannot find -> failed resume_failed (no automatic new "
+          "conversation; the session is not recorded)",
+          pr.get("continuation") == "resume" and info_r.get("state") == "failed"
+          and info_r.get("reason") == "resume_failed" and rec_r.get("session_id") is None,
+          (pr, info_r.get("state"), info_r.get("reason")))
+    jh, errh, ph = send(b, instruction="summarize the agy work", continue_from=jx, engine="claude")
+    info_h, call_h, _ = finished(b, jh)
+    stdin_h = str(call_h.get("stdin") or "")
+    check("continue_from an agy job with engine 'claude' -> handoff whose record names engine agy",
+          not errh and ph.get("continuation") == "handoff" and info_h.get("state") == "succeeded"
+          and "(engine: agy, mode: edit" in stdin_h and stdin_h.endswith(jobs.DIRECT_PREAMBLE + "summarize the agy work"),
+          (ph, info_h.get("state"), stdin_h[:200]))
+    wrong = [send(b, instruction="x", engine="agy", model="opus"), send(b, instruction="x", model="neon")]
+    listed = tool(b, "model_list", {})[0].get("engines") or {}
+    check("model names across engines are refused (agy + opus -> claude; claude + neon -> agy); model_list shows "
+          "claude and agy (not gpt) with the agy defaults and models",
+          wrong[0][1] and wrong[0][2].get("error") == "model_wrong_engine" and wrong[0][2].get("model_engine") == "claude"
+          and wrong[1][1] and wrong[1][2].get("error") == "model_wrong_engine" and wrong[1][2].get("model_engine") == "agy"
+          and list(listed) == ["claude", "agy"]
+          and listed["agy"] == {"defaults": {"edit": {"model": "gemini-4-neon", "effort": "high"},
+                                             "research": {"model": "gemini-4-neon", "effort": "high"}},
+                                "models": [{"id": "gemini-4-neon", "aliases": ["neon"]},
+                                           {"id": "gemini-3.5-pro", "aliases": ["pro"]}]},
+          ([w[2] for w in wrong], listed.get("agy")))
+
+    # --- 公開サーバ: tools/list の engine・instructions・ログイン画面 (ランナーは起動しない) ---------------------------
+    base = "https://bridge.selftest.invalid"
+    client_id = "selftest-client"
+    redirect = "https://oauth-redirect.googleusercontent.com/r/selftest-dummy-id"
+    cfg, _ = ps.load_config({
+        ps.ENV_BASE_URL: base, ps.ENV_CLIENT_ID: client_id,
+        ps.ENV_CLIENT_SECRET_SHA256: hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest(),
+        ps.ENV_REDIRECT_URIS: redirect, ps.ENV_PASSWORD: make_scrypt_hash(secrets.token_urlsafe(16), n=2**14),
+        ps.ENV_JOBS: "1", ps.ENV_AGY: "1",
+    })
+    ws_http = tmp / "agy-http-ws"
+    ws_http.mkdir()
+    jm = jobs.JobManager(NeverLauncher(), root=tmp / "agy-http", workspace_root=workspace.check_root(str(ws_http)),
+                         launchers={"agy": NeverLauncher()}, models_path=tmp / "models-absent.json")
+    methods = ps._mcp_methods(jm)
+    _, listed_tools = core.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, methods)
+    tools_by_name = {t["name"]: t for t in (listed_tools or {}).get("result", {}).get("tools", [])}
+    engine_schema = (tools_by_name.get("job_submit") or {}).get("inputSchema", {}).get("properties", {}).get("engine")
+    _, init = core.handle_message({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "selftest", "version": "0"}}},
+        methods)
+    instructions = str((init or {}).get("result", {}).get("instructions", ""))
+    check("public server with agy (no GPT): job_submit engine enum [claude, agy]; instructions explain engine 'agy', "
+          "research in plan mode, the agy defaults and that agy jobs wait for approval",
+          (engine_schema or {}).get("enum") == ["claude", "agy"] and "engine 'agy'" in instructions
+          and "plan mode" in instructions and "agy edit gemini-4-neon / high" in instructions
+          and "'agy' jobs (edit and research) wait for the operator's approval" in instructions
+          and "'gpt'" not in instructions, (engine_schema, instructions[-600:]))
+    app = ps.create_app(cfg, access_log=False, job_manager=jm) if cfg is not None else None
+    page = b""
+    if app is not None:
+        r = app.test_client().get("/oauth/authorize", base_url=base, query_string={
+            "response_type": "code", "client_id": client_id, "redirect_uri": redirect, "state": "s",
+            "code_challenge": "A" * 43, "code_challenge_method": "S256"})
+        page = r.data if r.status_code == 200 else b""
+    rt = ps._rt() if app is not None else None
+    check("login page and runtime with agy: names engine=agy (Antigravity CLI) and that agy jobs start after the "
+          "operator's approval; Runtime.agy_enabled, not agy_auto_start; the runner is not started",
+          rt is not None and rt.agy_enabled and not rt.agy_auto_start and not rt.gpt_enabled
+          and "engine=agy".encode() in page and "Antigravity CLI".encode() in page
+          and "agy のジョブは、このホストでの運用者の承認後に開始します".encode() in page
+          and not jm.runner_started, (rt.agy_enabled if rt else None, len(page)))
+
+
+def check_agy_engine(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    check_agy_static(tmp)
+    check_agy_config(tmp)
+    check_agy_jobs(tmp, managers)
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
@@ -3291,6 +3863,9 @@ def main() -> int:
                 check_labels(tmp, managers)
                 check_direct_post_checks(tmp, managers)
                 check_revert(tmp, managers)
+                check_notifications(tmp, managers)
+                check_engine_specs(tmp, managers)
+                check_agy_engine(tmp, managers)
             finally:
                 for jm in managers:
                     with contextlib.suppress(Exception):

@@ -29,7 +29,7 @@ from typing import AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, M
 import server as core
 
 EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
-                           ".private", ".jobs", ".claude", ".codex", ".ssh", ".aws"})
+                           ".private", ".jobs", ".claude", ".codex", ".gemini", ".antigravity", ".ssh", ".aws"})
 EXCLUDED_FILES = frozenset({".npmrc", ".pypirc", ".netrc", ".git-credentials"})
 EXCLUDED_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".dpapi")
 ENV_ALLOWED = frozenset({".env.example", ".env.sample", ".env.template"})
@@ -317,7 +317,7 @@ def _meta_line(rel: str, st: os.stat_result) -> bytes:
 
 
 def fingerprint_excluded(root: Path, *, exclude_top: Optional[Iterable[str]] = None) -> Dict[str, str]:
-    """除外名 (.git・.claude・.codex・.venv・venv・node_modules・.env*・鍵ファイル等) の改ざん検知用の指紋。
+    """除外名 (.git・.claude・.codex・.gemini・.antigravity・.venv・venv・node_modules・.env*・鍵ファイル等) の改ざん検知用の指紋。
     これらはスナップショット・差分に出ないので、直接編集モードの編集ジョブは実行前後でこの指紋を比べる。
 
     返すのは {除外エントリの相対パス ("/" 区切り): SHA-256 (16 進)} だけ。値はそのエントリ以下のメタデータ

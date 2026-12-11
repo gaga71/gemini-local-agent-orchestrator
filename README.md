@@ -37,10 +37,11 @@ flowchart LR
 ## What it can do
 
 1. **Orchestrate local coding agents from Gemini** — submit edit or research jobs to Claude Code CLI
-   (`engine="claude"`) or Codex CLI (`engine="gpt"`) and get back a report plus a unified diff. Short jobs can return
-   their result in the same call with `wait_sec` (up to 45 s).
+   (`engine="claude"`), Codex CLI (`engine="gpt"`) or Antigravity CLI (`engine="agy"`) and get back a report plus a
+   unified diff. Short jobs can return their result in the same call with `wait_sec` (up to 45 s).
 2. **Run in parallel with no extra approval** — 1 edit + 2 research + 1 action job at a time, started automatically
-   (Codex CLI jobs wait for local approval by default; see the `-GptAutoStart` warning below).
+   (Codex CLI and Antigravity CLI jobs wait for local approval by default; see the `-GptAutoStart` / `-AgyAutoStart`
+   warning below).
 3. **Chain and continue work** — `continue_from` resumes the same session (same engine) or hands off to the other
    engine; continuing an unfinished job schedules it to start when the parent succeeds.
 4. **Call your own tools** — commands, `127.0.0.1` HTTP APIs and one fixed tool of a local stdio MCP server, registered
@@ -64,8 +65,8 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 1. `python -m venv .venv` and `.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt`
 2. `tailscale funnel --bg 8766` and note `https://<host>.<tailnet>.ts.net`
 3. `.\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"` (interactive; note the client secret)
-4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"` (add `-EnableGpt` to also use Codex CLI; Codex CLI jobs then wait for
-   your approval with `job_admin.py`)
+4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"` (add `-EnableGpt` to also use Codex CLI and/or `-EnableAgy` to
+   also use Antigravity CLI; their jobs then wait for your approval with `job_admin.py`)
 5. Add a custom connector in Gemini with `https://<host>.<tailnet>.ts.net/mcp`, then `.\setup-public.ps1 -SetRedirect "<uri>"`
 6. Restart the server (stop it and run step 4 again), then connect again in Gemini
 
@@ -74,6 +75,15 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 > approval (it requires `-EnableGpt`). Codex CLI's sandbox can **read files outside the workspace**, so anyone holding a
 > token could then have GPT read other files your Windows user can read — credentials and the bridge's own
 > `.private\` folder included — and return them in the report. Read [SECURITY.md](SECURITY.md) before adding it.
+> **`-AgyAutoStart`** (requires `-EnableAgy`) does the same for Antigravity CLI jobs; this bridge does not confine
+> Antigravity CLI to the workspace either, so the same warning applies.
+
+**Antigravity CLI (`engine="agy"`, `-EnableAgy`).** Runs `agy --print --input-format text --output-format json
+--disable-slash-commands` with the instruction on stdin: `edit` adds `--mode accept-edits --sandbox`, `research` adds
+`--mode plan` (no writes). Defaults `gemini-4-neon` / `high` (aliases `neon`, `pro`; override in `models.json`).
+`continue_from` on an agy job resumes it with `--conversation <conversation_id>`. The executable is `MCP_AGY_PATH`
+(absolute path) or `agy` on `PATH`. A job succeeds only when `status` is `SUCCESS` and the exit code is 0.
+`autostart.ps1 -Install` takes the same `-EnableAgy` / `-AgyAutoStart` switches.
 
 ## MCP tools (direct-edit mode, 13 tools)
 
@@ -95,7 +105,7 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 
 Models: aliases and defaults come from `models.json` (copy `models.example.json`; gitignored). Without it a built-in
 table is used. It is re-read on every `job_submit` / `model_list` (no restart). Unlisted model ids are passed through
-as is, so new models work at once; a name that belongs to the other engine is refused (`model_wrong_engine`). If
+as is, so new models work at once; a name that belongs to another engine is refused (`model_wrong_engine`). If
 Claude Code CLI reports a different model than requested, the job still succeeds with `warnings: ["model_mismatch"]`.
 
 `wait_sec` (0–45 s, default 0) on `job_submit` / `action_run` waits for the job in the same call: if it finishes in

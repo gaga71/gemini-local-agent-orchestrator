@@ -83,7 +83,7 @@ def _print_job(job_id: str, rec: Dict[str, Any], text: Optional[str]) -> None:
     sha = str(rec.get("instruction_sha256") or "")
     task = jobs._task_of(rec)
     research = task == jobs.TASK_RESEARCH
-    engine = jobs.ENGINE_GPT if rec.get("engine") == jobs.ENGINE_GPT else jobs.ENGINE_CLAUDE
+    engine = rec.get("engine") if rec.get("engine") in (jobs.ENGINE_GPT, jobs.ENGINE_AGY) else jobs.ENGINE_CLAUDE
     default_model, default_effort = jobs.default_model_effort(engine, task)
     label = jobs.valid_label(rec.get("label"))
     print("=" * 72)
@@ -116,6 +116,15 @@ def _print_job(job_id: str, rec: Dict[str, Any], text: Optional[str]) -> None:
             print("              This job can search the web, so text GPT reads may end up in its search queries.")
         print("              GPT also follows AGENTS.md and runs scripts found in the folder, which earlier jobs "
               "(Claude's too) may have written: check those as well, not only the instruction below.")
+    elif engine == jobs.ENGINE_AGY:
+        agy_mode = " ".join(jobs.AGY_TASK_ARGS.get(task, jobs.AGY_TASK_ARGS[jobs.TASK_EDIT]))
+        print(f"Worker      : Gemini via Antigravity CLI, model {rec.get('model') or default_model}, "
+              f"effort {rec.get('effort') or default_effort}, {agy_mode}"
+              + (" (plan mode: no file writes)" if research else ""))
+        print("WARNING     : this bridge does not confine the Antigravity CLI to the target folder: it may READ files "
+              "outside it. Reject instructions that ask it to read or report such files.")
+        print("              It may also follow instruction files found in the folder (for example GEMINI.md), which "
+              "earlier jobs may have written: check those as well, not only the instruction below.")
     else:
         tools = jobs.CLAUDE_TASK_TOOLS.get(task, jobs.CLAUDE_TASK_TOOLS[jobs.TASK_EDIT]).replace(",", "/")
         print(f"Worker      : Claude Code, model {rec.get('model') or default_model}, "

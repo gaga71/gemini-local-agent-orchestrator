@@ -86,8 +86,10 @@ are rejected. Tool results are JSON text in `content[0].text` with `isError` set
 | `MCP_JOBS_ENABLED=1` only | dummy-project jobs (verification) | `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`; every job needs `job_admin.py approve` |
 | `MCP_WORKSPACE_ROOT=<folder>` | **direct-edit mode** (normal use) | all 13 tools: `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`, `job_wait`, `job_revert`, `workspace_list`, `workspace_read`, `workspace_search`, `action_list`, `action_run`, `model_list` |
 
-`MCP_GPT_ENABLED=1` adds the `engine` argument. In direct-edit mode, Claude Code CLI jobs (`engine="claude"`) and
-action jobs start automatically; Codex CLI jobs (`engine="gpt"`) start automatically only with `MCP_GPT_AUTO_START=1`, otherwise they wait up to 30 minutes for
+`MCP_GPT_ENABLED=1` and/or `MCP_AGY_ENABLED=1` add the `engine` argument (its enum lists only the enabled engines:
+`claude`, then `gpt`, then `agy`). In direct-edit mode, Claude Code CLI jobs (`engine="claude"`) and action jobs start
+automatically; Codex CLI jobs (`engine="gpt"`) start automatically only with `MCP_GPT_AUTO_START=1` and Antigravity
+CLI jobs (`engine="agy"`) only with `MCP_AGY_AUTO_START=1`, otherwise they wait up to 30 minutes for
 `job_admin.py approve`.
 
 ## 4. Jobs
@@ -146,7 +148,8 @@ The newest 50 job folders are kept in `.jobs\`; older finished ones are deleted 
 
 1. Snapshot the workspace into `.jobs\<id>\base` (comparison only; excluded names and `outputs\` are skipped;
    limits 5,000 files / 100 MB; links and junctions are never followed). Also fingerprint the excluded names
-   (`.git`, `.claude`, `.codex`, `.venv`, `venv`, `node_modules`, `.env*`, key files, …): relative name, type, size and
+   (`.git`, `.claude`, `.codex`, `.gemini`, `.antigravity`, `.venv`, `venv`, `node_modules`, `.env*`, key files, …):
+   relative name, type, size and
    modification time only — file contents are never read; kept in memory only; up to 500,000 entries, otherwise the
    job fails with `workspace_too_large` before it starts.
 2. Launch the worker with the workspace as `cwd`, the instruction on **stdin** after a fixed preamble.
@@ -166,7 +169,7 @@ The newest 50 job folders are kept in `.jobs\`; older finished ones are deleted 
 | --- | --- | --- |
 | `instruction` | 1–8000 characters, no control characters except tab / newline | required |
 | `mode` | `edit` / `research` | `edit`; with `continue_from`, the parent's mode |
-| `engine` | `claude` / `gpt` (only with `MCP_GPT_ENABLED=1`) | parent's engine with `continue_from`; `gpt` for `research` when GPT is enabled; otherwise `claude` |
+| `engine` | `claude` / `gpt` (only with `MCP_GPT_ENABLED=1`) / `agy` (only with `MCP_AGY_ENABLED=1`) | parent's engine with `continue_from`; `gpt` for `research` when GPT is enabled; otherwise `claude` |
 | `model` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`; a model id or an alias, resolved with the model table (4.7) | see 4.7; same engine continuation keeps the parent's |
 | `effort` | `low` / `medium` / `high` / `xhigh` / `max` | see 4.7; same engine continuation keeps the parent's |
 | `continue_from` | 32-hex job ID | — |
@@ -254,6 +257,22 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
       [<thread_id>] -
 ```
 
+**Antigravity CLI** (`engine="agy"`, `MCP_AGY_ENABLED=1` / `-EnableAgy`):
+
+```text
+agy --print --input-format text --output-format json --disable-slash-commands
+    edit:     --mode accept-edits --sandbox
+    research: --mode plan
+    --model <model> --effort <effort>
+    [--conversation <conversation_id>]
+```
+
+The instruction goes on stdin. The single JSON result (`conversation_id`, `status`, `response`, `error`,
+`duration_seconds`, `num_turns`, `usage`) becomes the report: `response` is the report text, `conversation_id` (UUID
+only) is recorded as the session and passed back with `--conversation` on a same-engine `continue_from`. The job
+succeeds only when `status == "SUCCESS"` and the exit code is 0; otherwise `error` is added to the report
+(`cli_reported_error` / `cli_failed`). No model names are reported, so there is no `model_mismatch` check.
+
 Built-in defaults (overridable in `models.json`, 4.7):
 
 | Engine / mode | Model | Effort |
@@ -262,14 +281,17 @@ Built-in defaults (overridable in `models.json`, 4.7):
 | claude / research | `claude-fable-5-2` | `high` |
 | gpt / edit | `gpt-6.1-sol` | `high` |
 | gpt / research | `gpt-6-luna` | `xhigh` |
+| agy / edit | `gemini-4-neon` | `high` |
+| agy / research | `gemini-4-neon` | `high` |
 
-Launch details common to both:
+Launch details common to all engines:
 
-- **Executable lookup:** `MCP_CLAUDE_PATH` / `MCP_CODEX_PATH` (absolute path) → default install location
-  (`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`; Codex CLI standalone
-  `%CODEX_HOME%`/`%USERPROFILE%\.codex\packages\standalone\releases\<tested version>\bin\codex.exe`) → `PATH`.
+- **Executable lookup:** `MCP_CLAUDE_PATH` / `MCP_CODEX_PATH` / `MCP_AGY_PATH` (absolute path) → default install
+  location (`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`; Codex CLI standalone
+  `%CODEX_HOME%`/`%USERPROFILE%\.codex\packages\standalone\releases\<tested version>\bin\codex.exe`; none for agy)
+  → `PATH` (`.exe` preferred over a `.cmd` shim).
 - **Version check:** `--version` runs at startup. A version other than the tested one (`CLAUDE_EXPECTED_VERSION`,
-  `CODEX_EXPECTED_VERSION` in `jobs.py`) only logs a **warning**; the server refuses to start only if `--version`
+  `CODEX_EXPECTED_VERSION`, `AGY_EXPECTED_VERSION` in `jobs.py`) only logs a **warning**; the server refuses to start only if `--version`
   itself fails. The executable's SHA-256 is recorded at startup and re-checked before every launch (`cli_changed`).
 - **Process:** created suspended, assigned to a Windows Job Object with `KILL_ON_JOB_CLOSE`, then resumed; no shell;
   no console window. Cancel / timeout / server exit kill the whole tree.
@@ -282,8 +304,8 @@ Launch details common to both:
 
 `models.json` in the bridge folder (copy `models.example.json`; gitignored; not writable through MCP) is re-read on
 every `job_submit` / `model_list` (no restart). Without it the built-in table is used (`claude`: `claude-opus-5-5`
-`opus`, `claude-fable-5-2` `fable`, `claude-sonnet-5-5` `sonnet`; `gpt`: `gpt-6.1-sol` `sol`, `gpt-6-luna` `luna`; the
-defaults in 4.6). If the file is unreadable or invalid, a warning is logged and the built-in table is used.
+`opus`, `claude-fable-5-2` `fable`, `claude-sonnet-5-5` `sonnet`; `gpt`: `gpt-6.1-sol` `sol`, `gpt-6-luna` `luna`;
+`agy`: `gemini-4-neon` `neon`, `gemini-3.5-pro` `pro`; the defaults in 4.6). If the file is unreadable or invalid, a warning is logged and the built-in table is used.
 
 ```json
 {"version": 1, "engines": {"claude": {"models": {"<model id>": ["<alias>", ...]},
@@ -348,7 +370,7 @@ drive root, contain no `.`/`..`, have no link or junction in any level, and not 
 MCP clients pass only relative paths, which are matched component by component against real directory entries.
 
 Hidden from list / read / search / snapshots / diffs: directories `.git .hg .svn .venv venv node_modules __pycache__
-.private .jobs .claude .codex .ssh .aws`; files `.npmrc .pypirc .netrc .git-credentials`; suffixes `.pem .key .pfx
+.private .jobs .claude .codex .gemini .antigravity .ssh .aws`; files `.npmrc .pypirc .netrc .git-credentials`; suffixes `.pem .key .pfx
 .p12 .dpapi`; any `.env*` except `.env.example`, `.env.sample`, `.env.template`. Links and junctions are listed but
 never followed. Limits: list 1,000 entries; read 1 MB / 64,000 chars; search 3,000 files / 30 MB / 5 s / 200 hits.
 Responses never contain the absolute root path.
@@ -443,9 +465,12 @@ file (relative path, size). Example: [actions.example.json](actions.example.json
 | `MCP_WORKSPACE_ROOT` | direct-edit mode workspace (`-WorkspaceRoot`) |
 | `MCP_GPT_ENABLED` | `1` allows `engine="gpt"` (`-EnableGpt`) |
 | `MCP_GPT_AUTO_START` | `1` starts GPT jobs without approval (`-GptAutoStart`; needs the two above) |
+| `MCP_AGY_ENABLED` | `1` allows `engine="agy"` (`-EnableAgy`) |
+| `MCP_AGY_AUTO_START` | `1` starts agy jobs without approval (`-AgyAutoStart`; needs `MCP_AGY_ENABLED=1` and `MCP_WORKSPACE_ROOT`) |
 | `MCP_LOG_FILE` | append stderr to this file (`-LogFile`; rotated at 5 MB) |
 | `MCP_CLAUDE_PATH` | optional absolute path to `claude.exe` (set it yourself) |
 | `MCP_CODEX_PATH` | optional absolute path to `codex.exe` (set it yourself) |
+| `MCP_AGY_PATH` | optional absolute path to `agy.exe` (set it yourself; otherwise `agy` on `PATH`) |
 
 Invalid or missing values make the server refuse to start (fail closed); error messages name the variable, never the
 value. `public_server.py --check-config` validates without starting or touching token storage.

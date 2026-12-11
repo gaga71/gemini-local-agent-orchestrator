@@ -27,6 +27,12 @@ Claude Code の代わりに Codex CLI (codex exec、ChatGPT プランでログ�
 ユーザー設定 (~/.codex/config.toml の MCP サーバ等) は読まず、workspace-write サンドボックス (cwd 内のみ書き込み可・
 ネットワークなし) でコマンドも実行できる。ジョブの流れ・上限・事後チェックは Claude と同じ。
 
+Antigravity ワーカー (JobManager(launchers={"agy": ...})、MCP_AGY_ENABLED=1 のとき): job_submit の engine="agy" で、
+Antigravity CLI (agy --print。指示文は stdin、結果は --output-format json) が同じ作業フォルダを編集する
+(edit: --mode accept-edits --sandbox、research: --mode plan で書き込みなし)。セッションは出力の conversation_id を
+記録し、continue_from では --conversation <id> で再開する。GPT と同じく直接編集モードでも既定で運用者の承認が必要
+(MCP_AGY_AUTO_START=1 / JobManager(agy_auto_start=True) で承認なし)。
+
 同時実行・継続・調査 (直接編集モード): 編集ジョブ (mode="edit") は全体で同時 MAX_EDIT_JOBS 件 (承認待ちを含む)、
 調査ジョブ (mode="research"。ファイルは変更せず、スナップショット・差分も作らない) は編集と並行して同時
 MAX_RESEARCH_JOBS 件まで。調査は Claude なら Read ツールのみ (相談・設計・レビュー向け)、GPT なら読み取り専用
@@ -77,8 +83,8 @@ post_hashes に記録する。job_revert は base の検証 (base_manifest と�
 pending / running の間は busy、revert の間は編集・action の提出も busy にする (ファイル I/O 中は self._lock を持たない)。
 除外名・outputs/・フォルダそのものは扱わず、post_hashes の無いジョブ (調査・action・未実行・旧ジョブ) は対象外。
 
-ワーカー CLI の場所: 環境変数 MCP_CLAUDE_PATH / MCP_CODEX_PATH (絶対パス) があればそれを使い、無ければ既定の
-インストール先、それも無ければ PATH 上の claude / codex を使う。バージョンが動作確認済みの版
+ワーカー CLI の場所: 環境変数 MCP_CLAUDE_PATH / MCP_CODEX_PATH / MCP_AGY_PATH (絶対パス) があればそれを使い、無ければ
+既定のインストール先 (agy には無い)、それも無ければ PATH 上の claude / codex / agy を使う。バージョンが動作確認済みの版
 (CLAUDE_EXPECTED_VERSION / CODEX_EXPECTED_VERSION) と違っても標準エラーに警告を出して起動する
 (--version 自体が失敗したときだけ起動しない)。起動時に記録した実体の SHA-256 と違えば実行しない点は変わらない。
 
@@ -317,12 +323,54 @@ def codex_args(task: str, model: str, effort: str) -> Tuple[str, ...]:
 #   継続: codex exec resume <共通> <モデル・effort> <モード別> <thread_id> -
 CODEX_ARGS: Tuple[str, ...] = ("exec", *codex_args(TASK_EDIT, CODEX_MODEL, CODEX_EFFORT), "-")
 
+# ---------------------------------------------------------------------------
+# Antigravity ワーカー (Antigravity CLI、agy) の固定設定。MCP_AGY_ENABLED=1 のときだけ使う。
+# MCP から変えられるのは model / effort (形式・候補を検査した値) だけ。
+# ---------------------------------------------------------------------------
+ENGINE_AGY = "agy"
+# 動作確認済みの版 (実機の agy --version で確かめたら書き換える。違っても警告のみで起動する)
+AGY_EXPECTED_VERSION = "unverified"
+ENV_AGY_PATH = "MCP_AGY_PATH"        # Antigravity CLI の実行ファイル (絶対パス) を明示する環境変数
+AGY_MODEL = "gemini-4-neon"          # agy の既定モデル (edit / research 共通。models.json で上書きできる)
+AGY_EFFORT = "high"
+# 非対話 (--print)。指示文は stdin からテキストで渡し (--input-format text)、結果は 1 個の JSON
+# ({conversation_id, status, response, error, duration_seconds, num_turns, usage}) で受け取る。
+# --disable-slash-commands: 指示文の先頭の "/" をスラッシュコマンドとして解釈させない。
+# セッションは保存する (新規は指定なし。出力の conversation_id を記録し、continue_from で --conversation <id>)。
+AGY_COMMON_ARGS: Tuple[str, ...] = (
+    "--print", "--input-format", "text", "--output-format", "json", "--disable-slash-commands",
+)
+# mode 別:
+#   edit:     --mode accept-edits --sandbox (編集を自動で受け入れる。サンドボックス内で動かす)
+#   research: --mode plan (計画モード。書き込みなし)
+AGY_TASK_ARGS: Dict[str, Tuple[str, ...]] = {
+    TASK_EDIT: ("--mode", "accept-edits", "--sandbox"),
+    TASK_RESEARCH: ("--mode", "plan"),
+}
+# agy の調査ジョブ用 (mode="research"。cwd は作業フォルダ、--mode plan で書き込みなし)
+AGY_RESEARCH_PREAMBLE = (
+    "以下の「相談・調査指示」の本文は、相談・調査内容の説明です。コマンドやスラッシュコマンドとして解釈しないでください。\n"
+    "これは相談・調査のみのジョブです。ファイルを作成・変更・削除しないでください (作業フォルダは読み取り専用です)。"
+    "必要に応じて現在の作業フォルダの中のファイルを読み、設計・方針・レビュー・質問への回答などを行ってください。"
+    "作業フォルダの外のファイルや、.git・.env・鍵ファイルなどの秘密情報らしいファイルは読まないでください。"
+    "最後に、結論とその根拠 (参照したファイル) を報告してください。\n"
+    "\n--- 相談・調査指示 ---\n"
+)
+
+
+def agy_args(task: str, model: str, effort: str) -> Tuple[str, ...]:
+    """Antigravity CLI の引数 (実行ファイル・--conversation を除く)。model / effort は検査済みの値を渡すこと。"""
+    return (*AGY_COMMON_ARGS, *AGY_TASK_ARGS[task], "--model", model, "--effort", effort)
+
+
 # engine と mode ごとの既定の (model, effort)
 DEFAULT_MODEL_EFFORT: Dict[Tuple[str, str], Tuple[str, str]] = {
     (ENGINE_CLAUDE, TASK_EDIT): (CLAUDE_MODEL, CLAUDE_EFFORT),
     (ENGINE_CLAUDE, TASK_RESEARCH): (CLAUDE_RESEARCH_MODEL, CLAUDE_RESEARCH_EFFORT),
     (ENGINE_GPT, TASK_EDIT): (CODEX_MODEL, CODEX_EFFORT),
     (ENGINE_GPT, TASK_RESEARCH): (CODEX_RESEARCH_MODEL, CODEX_RESEARCH_EFFORT),
+    (ENGINE_AGY, TASK_EDIT): (AGY_MODEL, AGY_EFFORT),
+    (ENGINE_AGY, TASK_RESEARCH): (AGY_MODEL, AGY_EFFORT),
 }
 
 
@@ -373,6 +421,14 @@ BUILTIN_MODELS: Dict[str, Dict[str, Any]] = {
         },
         "defaults": {TASK_EDIT: (CODEX_MODEL, CODEX_EFFORT),
                      TASK_RESEARCH: (CODEX_RESEARCH_MODEL, CODEX_RESEARCH_EFFORT)},
+    },
+    ENGINE_AGY: {
+        "models": {
+            "gemini-4-neon": ["neon"],
+            "gemini-3.5-pro": ["pro"],
+        },
+        "defaults": {TASK_EDIT: (AGY_MODEL, AGY_EFFORT),
+                     TASK_RESEARCH: (AGY_MODEL, AGY_EFFORT)},
     },
 }
 
@@ -999,6 +1055,75 @@ def codex_progress(stdout: bytes) -> Dict[str, Any]:
     return {"events": events, "commands_run": commands, "last_message": last}
 
 
+AGY_SUCCESS_STATUS = "SUCCESS"
+
+
+def _load_agy_json(stdout: bytes) -> Optional[Dict[str, Any]]:
+    """agy --output-format json の出力 (1 個の JSON オブジェクト)。全体が JSON でなければ、前に余計な行 (警告など) が
+    付いた場合に備えて、最後の "{" で始まる行を 1 行の JSON として読む。"""
+    try:
+        text = stdout.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        data = None
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    data = json.loads(line)
+                except (ValueError, RecursionError):
+                    data = None
+                break
+    return data if isinstance(data, dict) else None
+
+
+def parse_agy_output(stdout: bytes) -> Optional[Dict[str, Any]]:
+    """agy --print --output-format json の結果 ({conversation_id, status, response, error, duration_seconds,
+    num_turns, usage}) から、レポートに使う項目とセッション ID (conversation_id。UUID 形式のときだけ) を取り出す。
+    status が "SUCCESS" のときだけ成功とし (終了コード 0 との組み合わせは JobManager が見る)、それ以外は
+    エラー扱いにして error (無ければ status) を本文に添える。モデル名は報告しない (--model で固定している)。"""
+    data = _load_agy_json(stdout)
+    if data is None:
+        return None
+
+    def _int(value: Any) -> Optional[int]:
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    status = data.get("status")
+    response = data.get("response")
+    error = data.get("error")
+    is_error = status != AGY_SUCCESS_STATUS
+    result = response if isinstance(response, str) else ""
+    if is_error:
+        if isinstance(error, str) and error.strip():
+            detail = error
+        else:
+            detail = f"status {status[:64]}" if isinstance(status, str) and status else "no status reported"
+        result = (result + "\n\n" if result else "") + "[Antigravity error] " + detail[:2000]
+    seconds = data.get("duration_seconds")
+    duration_ms: Optional[int] = None
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and 0 <= seconds < 10 ** 7:
+        duration_ms = int(round(seconds * 1000))
+    if not is_error:
+        subtype = "success"
+    elif isinstance(status, str) and status:
+        subtype = status[:64].lower()
+    else:
+        subtype = "error"
+    return {
+        "subtype": subtype,
+        "is_error": is_error,
+        "num_turns": _int(data.get("num_turns")),
+        "duration_ms": duration_ms,
+        "models_used": [],  # agy の JSON はモデル名を出さない (--model で固定している)
+        "result": result,
+        "session_id": valid_session_id(data.get("conversation_id")),
+    }
+
+
 def parse_worker_output(engine: str, stdout: bytes) -> Optional[Dict[str, Any]]:
     """engine の EngineSpec.parse_output で解釈する (未知のエンジン名は Claude の形式として読む。従来どおり)。"""
     spec = ENGINE_SPECS.get(engine) or ENGINE_SPECS[ENGINE_CLAUDE]
@@ -1426,9 +1551,31 @@ def codex_executable() -> Path:
     return _locate_executable(ENV_CODEX_PATH, "Codex CLI", default, "codex")
 
 
+def agy_executable() -> Path:
+    """Antigravity CLI の実行ファイル。MCP_AGY_PATH (絶対パス) → PATH 上の agy (Windows では agy.exe を
+    .cmd シムより優先) の順。既定のインストール先は持たない (見つからなければ MCP_AGY_PATH を案内する)。"""
+    return _locate_executable(ENV_AGY_PATH, "Antigravity CLI", None, "agy")
+
+
+def agy_argv(exe: str, task: str, session_id: Optional[str], resume: bool,
+             model: Optional[str] = None, effort: Optional[str] = None) -> List[str]:
+    """Antigravity CLI の argv。--model / --effort は検査済みの値、mode 別の引数は AGY_TASK_ARGS。
+    新規では session_id は使わない (conversation_id は出力から得る)。継続は末尾に --conversation <id> (UUID 形式のみ)。"""
+    if task not in AGY_TASK_ARGS:
+        raise JobFailure("mode_unavailable")
+    model, effort = _checked_model_effort(ENGINE_AGY, task, model, effort)
+    argv = [exe, *agy_args(task, model, effort)]
+    if not resume:
+        return argv
+    sid = valid_session_id(session_id)
+    if sid is None:
+        raise JobFailure("resume_failed")
+    return argv + ["--conversation", sid]
+
+
 # ---------------------------------------------------------------------------
 # ワーカーエンジンの定義 (EngineSpec)。エンジンごとの違いはすべて ENGINE_SPECS に集め、JobManager は
-# ENGINE_SPECS[engine] の属性だけを見る (engine == "gpt" のような分岐を書かない)。新しいエンジン (例: agy) は、CLI の
+# ENGINE_SPECS[engine] の属性だけを見る (engine == "gpt" のような分岐を書かない)。新しいエンジン (agy もこの形) は、CLI の
 # 探し方・argv・出力の解釈・前置き文などを用意して ENGINE_SPECS に 1 件加え、モデル表の既定値 (BUILTIN_MODELS /
 # DEFAULT_MODEL_EFFORT) も書く。ENGINES・job_submit の engine の候補・model_list の対象は ENGINE_SPECS から作る。
 # ---------------------------------------------------------------------------
@@ -1531,6 +1678,23 @@ ENGINE_SPECS: Dict[str, EngineSpec] = {
         usage_limit_marker="usage limit",  # ChatGPT プランの使用上限 (時間をおけば再実行できる) -> gpt_usage_limit
         env_allow=CODEX_ENV_ALLOW,
     ),
+    ENGINE_AGY: EngineSpec(
+        name=ENGINE_AGY, label="Antigravity CLI", path_env=ENV_AGY_PATH,
+        expected_version=AGY_EXPECTED_VERSION, locate=agy_executable, argv=agy_argv,
+        parse_output=parse_agy_output, parse_progress=None,  # 結果は最後に 1 個の JSON で出るだけ (途中経過なし)
+        preambles=MappingProxyType({(TARGET_DUMMY, TASK_EDIT): WORKER_PREAMBLE,
+                                    (TARGET_DIRECT, TASK_EDIT): DIRECT_PREAMBLE,
+                                    (TARGET_DIRECT, TASK_RESEARCH): AGY_RESEARCH_PREAMBLE}),
+        tasks=frozenset(AGY_TASK_ARGS),
+        session=SESSION_REPORTED,    # 新規の conversation_id は出力の JSON から記録する
+        # agy のサンドボックス・plan モードが作業フォルダ外の読み取りを防ぐかは確認していない。GPT と同じく
+        # 直接編集モードでも既定で運用者のローカル承認 (job_admin.py) を必須にする。
+        # MCP_AGY_AUTO_START=1 (JobManager(agy_auto_start=True)) のときだけ承認なしで自動開始する
+        approval_default=True,
+        reports_models=False,        # agy の JSON はモデル名を出さない (--model で固定している)
+        usage_limit_marker=None,     # 使用上限のエラー文は未確認 (cli_reported_error / cli_failed として扱う)
+        env_allow=(),                # 認証情報はユーザープロファイル側 (共通の許可リストの USERPROFILE 等) にある
+    ),
 }
 ENGINES: Tuple[str, ...] = tuple(ENGINE_SPECS)
 
@@ -1560,6 +1724,12 @@ def check_gpt_environment() -> SubprocessLauncher:
     """GPT ワーカー (Codex CLI) の起動前チェック (状態は変更しない)。通れば本番用ランチャーを返す。
     Windows / Job Object / .jobs の検査は check_environment() が先に行う。"""
     return check_engine_environment(ENGINE_GPT)
+
+
+def check_agy_environment() -> SubprocessLauncher:
+    """Antigravity ワーカー (agy) の起動前チェック (状態は変更しない)。通れば本番用ランチャーを返す。
+    Windows / Job Object / .jobs の検査は check_environment() が先に行う。"""
+    return check_engine_environment(ENGINE_AGY)
 
 
 def check_environment(seed_dir: Path = SEED_DIR, root: Path = JOBS_ROOT) -> SubprocessLauncher:
@@ -1737,14 +1907,31 @@ _TOOL_ARGS: Dict[str, Tuple[frozenset, frozenset]] = {
 }
 
 
+# job_submit の engine の説明 (エンジンごと)。job_tools() は有効なエンジンの分だけを並べる
+_ENGINE_CHOICES: Dict[str, str] = {
+    ENGINE_CLAUDE: "'claude' (default): Claude Code with Read/Edit/Write only (no commands).",
+    ENGINE_GPT: ("'gpt': GPT through the Codex CLI; it can also run commands, but only inside a sandbox that may "
+                 "write only to the target folder and has no network."),
+    ENGINE_AGY: ("'agy': Gemini through the Antigravity CLI; edit jobs run in its accept-edits mode inside its "
+                 "sandbox, research jobs in its plan mode (no file writes)."),
+}
+
+
+def _engine_property_description(engines: Sequence[str]) -> str:
+    return "Which AI does the edit. " + " ".join(_ENGINE_CHOICES[e] for e in engines if e in _ENGINE_CHOICES)
+
+
+# engine の全候補 (ENGINES)。tools/list では job_tools() が有効なエンジンだけに絞る
 ENGINE_PROPERTY: Dict[str, Any] = {
     "type": "string", "enum": list(ENGINES), "default": ENGINE_CLAUDE,
-    "description": (
-        "Which AI does the edit. 'claude' (default): Claude Code with Read/Edit/Write only (no commands). "
-        "'gpt': GPT through the Codex CLI; it can also run commands, but only inside a sandbox that may write "
-        "only to the target folder and has no network."
-    ),
+    "description": _engine_property_description(ENGINES),
 }
+
+
+def _join_or(items: Sequence[str]) -> str:
+    """["a"] -> "a"、["a", "b"] -> "a or b"、["a", "b", "c"] -> "a, b or c"。"""
+    items = list(items)
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " or " + items[-1]
 
 
 # job_submit の wait_sec (直接編集モードのみ)。action_run の wait_sec は actions.ACTION_TOOLS に同じ範囲で定義する
@@ -1796,27 +1983,37 @@ def _checked_wait_sec(value: Any) -> int:
     return value
 
 
-def describe_defaults(gpt: bool = False, table: Optional[Mapping[str, Mapping[str, Any]]] = None) -> str:
-    """engine / mode ごとの既定の model / effort (ツールや initialize の説明文用)。table を渡せばその既定値
-    (models.json を読んだ表)、省略時は組み込み表。"""
+def _enabled_engines(gpt: bool, agy: bool) -> List[str]:
+    """有効なエンジン (ENGINE_SPECS の順。claude は常に有効)。"""
+    enabled = {ENGINE_CLAUDE, *((ENGINE_GPT,) if gpt else ()), *((ENGINE_AGY,) if agy else ())}
+    return [engine for engine in ENGINES if engine in enabled]
+
+
+def describe_defaults(gpt: bool = False, table: Optional[Mapping[str, Mapping[str, Any]]] = None, *,
+                      agy: bool = False) -> str:
+    """engine / mode ごとの既定の model / effort (ツールや initialize の説明文用)。有効なエンジン (claude と、
+    gpt / agy が True ならそれも) だけを並べる。table を渡せばその既定値 (models.json を読んだ表)、省略時は組み込み表。"""
     source = BUILTIN_MODELS if table is None else table
-    engines = (ENGINE_CLAUDE, ENGINE_GPT) if gpt else (ENGINE_CLAUDE,)
     return ", ".join(f"{engine} {task} {' / '.join(table_defaults(source, engine, task))}"
-                     for engine in engines for task in TASKS)
+                     for engine in _enabled_engines(gpt, agy) for task in TASKS)
 
 
 def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
-              table: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[Dict[str, Any]]:
+              table: Optional[Mapping[str, Mapping[str, Any]]] = None, *, agy: bool = False,
+              agy_auto_start: bool = False) -> List[Dict[str, Any]]:
     """tools/list 用。直接編集モードでは説明文を差し替えて job_submit に mode / continue_from / model / effort を
-    加え、job_wait・job_revert・model_list を加える。GPT 有効時は engine を加える。
-    ダミーモードで GPT なしなら JOB_TOOLS そのもの (従来どおり)。table (モデル表) は説明文の既定値に使う
+    加え、job_wait・job_revert・model_list を加える。Claude 以外のエンジン (gpt / agy) が有効なら engine を加え、
+    その enum は有効なエンジンだけ (claude, 有効なら gpt, 有効なら agy の順) にする。
+    ダミーモードで他のエンジンなしなら JOB_TOOLS そのもの (従来どおり)。table (モデル表) は説明文の既定値に使う
     (省略時は組み込み表)。"""
-    if not direct and not gpt:
+    engines = _enabled_engines(gpt, agy)
+    multi = len(engines) > 1
+    if not direct and not multi:
         return JOB_TOOLS
     tools = copy.deepcopy(JOB_TOOLS)
     submit, get, cancel, listing = tools
     props = submit["inputSchema"]["properties"]
-    defaults = describe_defaults(gpt, table)
+    defaults = describe_defaults(gpt, table, agy=agy)
     if direct:
         submit["description"] = (
             "Submit an instruction (1-8000 characters) for the workspace folder on the bridge host. It starts "
@@ -1874,32 +2071,49 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
             "type": "string", "minLength": 1, "maxLength": LABEL_MAX_CHARS,
             "description": "Only jobs with this label (case-insensitive), as given to job_submit / action_run.",
         }
-    if gpt:
+    if multi:
+        names = _join_or(engines)  # "claude or gpt" / "claude or agy" / "claude, gpt or agy"
         submit["description"] = submit["description"].replace(
-            "Claude Code (Read/Edit/Write only)", "the chosen AI (engine: claude or gpt)", 1).replace(
+            "Claude Code (Read/Edit/Write only)", f"the chosen AI (engine: {names})", 1).replace(
             "Claude Code edits a fresh copy of the dummy project using only Read/Edit/Write",
-            "the chosen AI (engine: claude or gpt) edits a fresh copy of the dummy project", 1)
-        submit["description"] += (
-            " engine selects the worker: 'claude' (default, Claude Code with Read/Edit/Write only) or 'gpt' "
-            "(GPT via the Codex CLI, which can also run commands inside a sandbox that writes only to the target "
-            "folder, without network)."
-        )
-        if direct:
+            f"the chosen AI (engine: {names}) edits a fresh copy of the dummy project", 1)
+        choices = ["'claude' (default, Claude Code with Read/Edit/Write only)"]
+        if gpt:
+            choices.append("'gpt' (GPT via the Codex CLI, which can also run commands inside a sandbox that writes "
+                           "only to the target folder, without network)")
+        if agy:
+            choices.append("'agy' (Gemini via the Antigravity CLI, which edits in its accept-edits mode inside its "
+                           "sandbox)")
+        submit["description"] += " engine selects the worker: " + _join_or(choices) + "."
+        if direct and gpt:
             submit["description"] += (
                 " With engine 'gpt', mode 'research' runs GPT in a read-only sandbox that can search the web; its "
                 "report cites source URLs."
             )
-        if direct and not gpt_auto_start:
+        if direct and agy:
+            submit["description"] += (" With engine 'agy', mode 'research' runs the Antigravity CLI in its plan mode "
+                                      "(no file writes).")
+        # 直接編集モードで承認制のエンジン (approval_default で、自動開始が指定されていないもの)
+        waiting = [e for e, on, auto in ((ENGINE_GPT, gpt, gpt_auto_start), (ENGINE_AGY, agy, agy_auto_start))
+                   if on and not auto]
+        if direct and waiting:
+            reasons = []
+            if ENGINE_GPT in waiting:
+                reasons.append("GPT's sandbox can read files outside the workspace")
+            if ENGINE_AGY in waiting:
+                reasons.append("the Antigravity CLI may read files outside the workspace")
             submit["description"] += (
-                " Exception: jobs with engine 'gpt' do not start automatically; they wait (up to 30 minutes) for the "
-                "operator to approve them on the bridge host, because GPT's sandbox can read files outside the "
-                "workspace. 'claude' jobs still start automatically."
+                f" Exception: jobs with engine {' or '.join(repr(e) for e in waiting)} do not start automatically; "
+                "they wait (up to 30 minutes) for the operator to approve them on the bridge host, because "
+                + " and ".join(reasons) + ". 'claude' jobs still start automatically."
             )
         engine = copy.deepcopy(ENGINE_PROPERTY)
+        engine["enum"] = list(engines)
+        engine["description"] = _engine_property_description(engines)
         if direct:
             engine.pop("default", None)  # 省略時は continue_from / mode によって決まる
-            engine["description"] += (" If omitted: the continued job's engine (with continue_from), 'gpt' for "
-                                      "mode 'research', otherwise 'claude'.")
+            engine["description"] += (" If omitted: the continued job's engine (with continue_from), "
+                                      + ("'gpt' for mode 'research', " if gpt else "") + "otherwise 'claude'.")
         props["engine"] = engine
     if direct:
         props["mode"] = {
@@ -1908,6 +2122,7 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
                 "'edit' (default): change files in the workspace. 'research': consult, design, review or investigate "
                 "without changing any file: Claude Code uses the Read tool only"
                 + (", GPT a read-only sandbox with web search (its report cites source URLs)" if gpt else "")
+                + (", the Antigravity CLI its plan mode (no file writes)" if agy else "")
                 + f". Up to {MAX_RESEARCH_JOBS} research jobs run alongside an edit job. If omitted with "
                 "continue_from, the continued job's mode is used."
             ),
@@ -2376,7 +2591,7 @@ class JobManager:
                  models_path: Path = MODELS_FILE, launchers: Optional[Mapping[str, Any]] = None,
                  auto_start_engines: Optional[AbstractSet[str]] = None,
                  notifier: Optional[Callable[[str, str], None]] = None,
-                 notify_min_sec: float = NOTIFY_MIN_SEC) -> None:
+                 notify_min_sec: float = NOTIFY_MIN_SEC, agy_auto_start: bool = False) -> None:
         self.launcher = launcher
         # engine -> ランチャー。launcher は Claude、gpt_launcher は GPT (ローカル設定 MCP_GPT_ENABLED=1 で渡されたとき
         # だけ)。launchers ({engine: ランチャー}) で ENGINE_SPECS のほかのエンジンも渡せる (同じエンジンの二重指定は不可)
@@ -2393,7 +2608,8 @@ class JobManager:
             self.launchers[engine] = given
         self.launcher = self.launchers.get(ENGINE_CLAUDE)
         # 直接編集モードで承認なしに自動開始するエンジン。省略時は EngineSpec.approval_default でないもの (Claude)。
-        # gpt_auto_start=True (MCP_GPT_AUTO_START=1) は GPT を加える (GPT は作業フォルダ外を読めるので既定は承認制)
+        # gpt_auto_start=True (MCP_GPT_AUTO_START=1) は GPT を、agy_auto_start=True (MCP_AGY_AUTO_START=1) は agy を加える
+        # (どちらも作業フォルダ外を読める・読めうるので既定は承認制)
         if auto_start_engines is None:
             auto = {name for name, spec in ENGINE_SPECS.items() if not spec.approval_default}
         else:
@@ -2403,6 +2619,8 @@ class JobManager:
                 raise ValueError(f"unknown engine(s) in auto_start_engines: {', '.join(unknown)}")
         if gpt_auto_start:
             auto.add(ENGINE_GPT)
+        if agy_auto_start:
+            auto.add(ENGINE_AGY)
         self.auto_start_engines: FrozenSet[str] = frozenset(auto)
         self.root = Path(root)
         self.seed_dir = Path(seed_dir)
@@ -2459,6 +2677,15 @@ class JobManager:
     def gpt_auto_start(self) -> bool:
         """GPT のジョブが直接編集モードで承認なしに自動開始するか (gpt_auto_start=True / auto_start_engines)。"""
         return ENGINE_GPT in self.auto_start_engines
+
+    @property
+    def agy_enabled(self) -> bool:
+        return ENGINE_AGY in self.launchers
+
+    @property
+    def agy_auto_start(self) -> bool:
+        """agy のジョブが直接編集モードで承認なしに自動開始するか (agy_auto_start=True / auto_start_engines)。"""
+        return ENGINE_AGY in self.auto_start_engines
 
     @property
     def multi_engine(self) -> bool:

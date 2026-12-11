@@ -29,6 +29,9 @@
   model_list はモデル表 (models.json。無ければ組み込み表) のモデル ID・短縮名・既定値を返す。
 * MCP_GPT_ENABLED=1 (ジョブ有効時のみ) で job_submit に engine を加え、"gpt" なら Codex CLI (GPT) が動く
   (編集は workspace-write サンドボックス、調査は読み取り専用サンドボックス + Web 検索)。
+* MCP_AGY_ENABLED=1 (ジョブ有効時のみ) で job_submit の engine に "agy" を加え、Antigravity CLI (Gemini) が動く
+  (編集は --mode accept-edits --sandbox、調査は --mode plan で書き込みなし)。実行ファイルは MCP_AGY_PATH (絶対パス)
+  → PATH 上の agy。直接編集モードでも agy のジョブは運用者の承認が必要 (MCP_AGY_AUTO_START=1 で承認なし)。
 * MCP_LOG_FILE を設定すると、標準エラー (アクセスログ・ジョブのログ) をそのファイルへ UTF-8 で追記する
   (起動時に 5 MB を超えていれば .1 へ退避)。
 * MCP_NOTIFY_ENABLED=1 (ジョブ有効時のみ。既定は無効) で、承認待ちになったジョブと、30 秒以上かかって
@@ -120,6 +123,9 @@ ENV_JOBS = "MCP_JOBS_ENABLED"
 ENV_WORKSPACE = "MCP_WORKSPACE_ROOT"
 ENV_GPT = "MCP_GPT_ENABLED"
 ENV_GPT_AUTO = "MCP_GPT_AUTO_START"
+ENV_AGY = "MCP_AGY_ENABLED"
+ENV_AGY_AUTO = "MCP_AGY_AUTO_START"
+ENV_AGY_PATH = jobs.ENV_AGY_PATH  # MCP_AGY_PATH (任意。agy の実行ファイルの絶対パス。jobs.agy_executable が読む)
 ENV_NOTIFY = "MCP_NOTIFY_ENABLED"
 ENV_LOG_FILE = "MCP_LOG_FILE"
 
@@ -244,6 +250,8 @@ class Config:
     gpt_enabled: bool = False  # ジョブで engine="gpt" (Codex CLI) を使えるようにする
     gpt_auto_start: bool = False  # 直接編集モードで GPT のジョブも承認なしで自動開始する (既定は承認制)
     notify_enabled: bool = False  # ジョブの承認待ち・長いジョブの終了を Windows のトーストで知らせる (既定は無効)
+    agy_enabled: bool = False  # ジョブで engine="agy" (Antigravity CLI) を使えるようにする
+    agy_auto_start: bool = False  # 直接編集モードで agy のジョブも承認なしで自動開始する (既定は承認制)
 
 
 def _parse_base_url(raw: str) -> Tuple[Optional[str], Optional[str]]:
@@ -359,6 +367,20 @@ def load_config(environ: Mapping[str, str]) -> Tuple[Optional[Config], List[str]
         errors.append(f"{ENV_GPT_AUTO}: must be 1 (GPT jobs start without approval) or 0 / unset")
     elif gpt_auto_raw == "1" and (gpt_raw != "1" or not workspace_raw):
         errors.append(f"{ENV_GPT_AUTO}: needs {ENV_GPT}=1 and {ENV_WORKSPACE}")
+    agy_raw = (environ.get(ENV_AGY) or "").strip()
+    if agy_raw not in ("", "0", "1"):
+        errors.append(f"{ENV_AGY}: must be 1 (allow the Antigravity worker) or 0 / unset")
+    elif agy_raw == "1" and jobs_raw != "1" and not workspace_raw:
+        errors.append(f"{ENV_AGY}: needs edit jobs ({ENV_JOBS}=1 or {ENV_WORKSPACE})")
+    agy_auto_raw = (environ.get(ENV_AGY_AUTO) or "").strip()
+    if agy_auto_raw not in ("", "0", "1"):
+        errors.append(f"{ENV_AGY_AUTO}: must be 1 (agy jobs start without approval) or 0 / unset")
+    elif agy_auto_raw == "1" and (agy_raw != "1" or not workspace_raw):
+        errors.append(f"{ENV_AGY_AUTO}: needs {ENV_AGY}=1 and {ENV_WORKSPACE}")
+    agy_path_raw = (environ.get(ENV_AGY_PATH) or "").strip().strip('"').strip()
+    if agy_raw == "1" and agy_path_raw and not os.path.isabs(agy_path_raw):
+        errors.append(f"{ENV_AGY_PATH}: must be an absolute path to the Antigravity CLI executable (or unset to "
+                      "use agy on PATH)")
     notify_raw = (environ.get(ENV_NOTIFY) or "").strip()
     if notify_raw not in ("", "0", "1"):
         errors.append(f"{ENV_NOTIFY}: must be 1 (Windows toast notifications for jobs) or 0 / unset")
@@ -379,6 +401,8 @@ def load_config(environ: Mapping[str, str]) -> Tuple[Optional[Config], List[str]
         gpt_enabled=gpt_raw == "1",
         gpt_auto_start=gpt_auto_raw == "1",
         notify_enabled=notify_raw == "1",
+        agy_enabled=agy_raw == "1",
+        agy_auto_start=agy_auto_raw == "1",
     ), []
 
 
@@ -772,6 +796,8 @@ class Runtime:
     direct_edit: bool = False
     gpt_enabled: bool = False
     gpt_auto_start: bool = False
+    agy_enabled: bool = False
+    agy_auto_start: bool = False
 
 
 _RT: Optional[Runtime] = None
@@ -844,6 +870,14 @@ _GPT_DIRECT_INSTRUCTIONS = (
     "source URLs); mode 'research' without an engine uses 'gpt'. While a GPT job runs, job_get also shows its "
     "progress."
 )
+_AGY_INSTRUCTIONS = (
+    " job_submit also takes engine 'agy': Gemini through the Antigravity CLI (edit jobs run in its accept-edits mode "
+    "inside its sandbox). It uses the same job flow, limits and checks as 'claude'; job_get shows which engine ran."
+)
+_AGY_DIRECT_INSTRUCTIONS = (
+    " With engine 'agy', mode 'research' runs the Antigravity CLI in its plan mode (no file writes); continue_from "
+    "on an 'agy' job resumes its conversation."
+)
 # _DIRECT_INSTRUCTIONS の既定値の位置 (起動時に読んだモデル表の既定値で置き換える)
 _MODEL_DEFAULTS_MARK = "{model_defaults}"
 
@@ -854,10 +888,11 @@ def _mcp_methods(job_manager: Optional[jobs.JobManager]) -> Dict[str, Any]:
         return core.METHODS
     root = job_manager.workspace_root  # 直接編集モードのときだけ設定されている
     gpt = job_manager.gpt_enabled
+    agy = job_manager.agy_enabled
     # 説明文の既定値は起動時のモデル表 (models.json) から作る (以後の変更は model_list と job_submit に即時反映)
     model_table = jobs.load_models(job_manager.models_path)
     job_tool_list = jobs.job_tools(root is not None, gpt=gpt, gpt_auto_start=job_manager.gpt_auto_start,
-                                   table=model_table)
+                                   table=model_table, agy=agy, agy_auto_start=job_manager.agy_auto_start)
     if root is not None:
         # 直接編集モードは DIRECT_TOOL_ORDER の固定順 (足りない・余るツールがあれば起動時に失敗させる)
         by_name = {tool["name"]: tool for tool in
@@ -867,7 +902,8 @@ def _mcp_methods(job_manager: Optional[jobs.JobManager]) -> Dict[str, Any]:
         tool_list = [by_name[name] for name in DIRECT_TOOL_ORDER]
     else:
         tool_list = [core.READ_SAMPLE_TOOL, *job_tool_list]
-    instructions = _DIRECT_INSTRUCTIONS.replace(_MODEL_DEFAULTS_MARK, jobs.describe_defaults(gpt, model_table)) \
+    instructions = _DIRECT_INSTRUCTIONS.replace(_MODEL_DEFAULTS_MARK,
+                                                jobs.describe_defaults(gpt, model_table, agy=agy)) \
         if root is not None else _JOBS_INSTRUCTIONS
     if gpt:
         instructions += _GPT_INSTRUCTIONS
@@ -875,6 +911,14 @@ def _mcp_methods(job_manager: Optional[jobs.JobManager]) -> Dict[str, Any]:
             instructions += _GPT_DIRECT_INSTRUCTIONS
         if root is not None and not job_manager.gpt_auto_start:
             instructions += (" In this workspace, 'gpt' jobs (edit and research) wait for the operator's approval "
+                             "on the bridge host (up to 30 minutes) before they start; 'claude' jobs start "
+                             "automatically.")
+    if agy:
+        instructions += _AGY_INSTRUCTIONS
+        if root is not None:
+            instructions += _AGY_DIRECT_INSTRUCTIONS
+        if root is not None and not job_manager.agy_auto_start:
+            instructions += (" In this workspace, 'agy' jobs (edit and research) wait for the operator's approval "
                              "on the bridge host (up to 30 minutes) before they start; 'claude' jobs start "
                              "automatically.")
 
@@ -964,6 +1008,8 @@ def build_runtime(config: Config, job_manager: Optional[jobs.JobManager] = None,
         direct_edit=direct,
         gpt_enabled=job_manager is not None and job_manager.gpt_enabled,
         gpt_auto_start=job_manager is not None and job_manager.gpt_auto_start,
+        agy_enabled=job_manager is not None and job_manager.agy_enabled,
+        agy_auto_start=job_manager is not None and job_manager.agy_auto_start,
     )
 
 
@@ -1199,6 +1245,18 @@ def _login_page(error: Optional[str] = None, status: int = 200) -> Response:
             operations += "。GPT のジョブは、このホストでの運用者の承認後に開始します"
         elif _rt().direct_edit:
             operations += "。GPT のジョブも承認なしで自動開始します"
+        operations += "）"
+    if _rt().agy_enabled:
+        operations += ("。AI として Antigravity CLI（engine=agy、Gemini）も選べます" if _rt().gpt_enabled
+                       else "。AI は Claude と Antigravity CLI（engine=agy、Gemini）から選べます")
+        operations += "（agy の編集は accept-edits モードでサンドボックス内で動きます"
+        if _rt().direct_edit:
+            operations += "。調査モードの agy は plan モードでファイルを変更しません"
+        operations += "。agy は作業フォルダ外のファイルを読む可能性があります"
+        if _rt().direct_edit and not _rt().agy_auto_start:
+            operations += "。agy のジョブは、このホストでの運用者の承認後に開始します"
+        elif _rt().direct_edit:
+            operations += "。agy のジョブも承認なしで自動開始します"
         operations += "）"
     body = (
         "<h1>アクセス許可の本人確認</h1>"
@@ -1474,18 +1532,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     job_manager: Optional[jobs.JobManager] = None
     launcher: Optional[jobs.SubprocessLauncher] = None
     gpt_launcher: Optional[jobs.SubprocessLauncher] = None
+    agy_launcher: Optional[jobs.SubprocessLauncher] = None
     if config.jobs_enabled:
         try:
             # Windows / Job Object / seed / Claude Code の実体と --version (版が確認済みの版と違えば警告のみ)
             launcher = jobs.check_environment()
             # GPT 有効時は Codex CLI の実体と --version も確認する (--version が失敗すれば起動しない)
             gpt_launcher = jobs.check_gpt_environment() if config.gpt_enabled else None
+            # agy 有効時は Antigravity CLI (MCP_AGY_PATH → PATH 上の agy) の実体と --version も確認する
+            agy_launcher = jobs.check_agy_environment() if config.agy_enabled else None
             # 通知 (MCP_NOTIFY_ENABLED=1): powershell.exe と notify.ps1 があることだけを確かめる (ここでは表示しない)
             notifier = jobs.make_toast_notifier() if config.notify_enabled else None
             if not args.check_config:
                 job_manager = jobs.JobManager(launcher, workspace_root=config.workspace_root,
                                               gpt_launcher=gpt_launcher, gpt_auto_start=config.gpt_auto_start,
-                                              notifier=notifier)
+                                              launchers={jobs.ENGINE_AGY: agy_launcher},
+                                              agy_auto_start=config.agy_auto_start, notifier=notifier)
                 recovered = job_manager.prepare()  # 前回の未完了ジョブは failed (gateway_restarted)。再開しない
                 if recovered:
                     print(f"[public] {recovered} unfinished job(s) from the previous run were marked failed "
@@ -1505,10 +1567,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     rt = _rt()
     claude_version = (launcher.version if launcher is not None else None) or "version unknown"
     codex_version = (gpt_launcher.version if gpt_launcher is not None else None) or "version unknown"
+    agy_version = (agy_launcher.version if agy_launcher is not None else None) or "version unknown"
     models_path = job_manager.models_path if job_manager is not None else jobs.MODELS_FILE
     model_table, models_problem = jobs.read_models(models_path)
     claude_edit_default = jobs.table_defaults(model_table, jobs.ENGINE_CLAUDE, jobs.TASK_EDIT)
     gpt_edit_default = jobs.table_defaults(model_table, jobs.ENGINE_GPT, jobs.TASK_EDIT)
+    agy_edit_default = jobs.table_defaults(model_table, jobs.ENGINE_AGY, jobs.TASK_EDIT)
     job_details: List[str] = []
     if config.workspace_root is not None:
         jobs_line = (f"ENABLED, DIRECT EDIT of {config.workspace_root} (Claude Code {claude_version}; "
@@ -1528,7 +1592,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"  job modes: edit (max {jobs.MAX_EDIT_JOBS} at a time) / research (no file changes; max "
             f"{jobs.MAX_RESEARCH_JOBS}, alongside edit); continue_from resumes / hands off; job_list lists jobs",
             "  job models: clients may choose model / effort (ids or aliases; model_list); defaults "
-            + jobs.describe_defaults(config.gpt_enabled, model_table),
+            + jobs.describe_defaults(config.gpt_enabled, model_table, agy=config.agy_enabled),
             models_line,
             f"  scheduling: continue_from an unfinished job / action_run after= (max {jobs.MAX_SCHEDULED_JOBS}); "
             f"job_wait up to {jobs.WAIT_MAX_SEC} s; timeout_min up to {jobs.TIMEOUT_MIN_MAX} min",
@@ -1560,6 +1624,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 jobs_line += "; GPT jobs START WITHOUT APPROVAL)"
             else:
                 jobs_line += "; GPT jobs need approval with job_admin.py)"
+        if not config.agy_enabled:
+            jobs_line += "; Antigravity worker disabled"
+        else:
+            agy_where = ENV_AGY_PATH if (os.environ.get(ENV_AGY_PATH) or "").strip() else "agy on PATH"
+            jobs_line += (f"; Antigravity worker ENABLED (engine=agy: Antigravity CLI {agy_version} from {agy_where}, "
+                          f"default {' / '.join(agy_edit_default)}, edit: --mode accept-edits --sandbox")
+            if config.workspace_root is not None:
+                jobs_line += ", research: --mode plan (no writes)"
+            jobs_line += "; it MAY READ files outside the workspace"
+            if config.workspace_root is None:
+                jobs_line += ")"
+            elif config.agy_auto_start:
+                jobs_line += "; agy jobs START WITHOUT APPROVAL)"
+            else:
+                jobs_line += "; agy jobs need approval with job_admin.py)"
     if config.jobs_enabled:
         if config.notify_enabled:
             job_details.append(f"  notify   : Windows toast ON (a job waits for approval; a job that took >= "

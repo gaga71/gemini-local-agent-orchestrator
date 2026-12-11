@@ -5,10 +5,10 @@
 .DESCRIPTION
   -Install    Registers the task "gemini-local-agent-orchestrator" for the current user. At logon (30 s delay) it runs:
                 powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File <here>\start-public.ps1
-                  -WorkspaceRoot <WorkspaceRoot> [-EnableGpt [-GptAutoStart]] [-Notify]
-                  -LogFile <here>\logs\public-server.log
+                  -WorkspaceRoot <WorkspaceRoot> [-EnableGpt [-GptAutoStart]] [-EnableAgy [-AgyAutoStart]]
+                  [-Notify] -LogFile <here>\logs\public-server.log
               By default only Claude Code is enabled and notifications are off; -EnableGpt / -GptAutoStart /
-              -Notify are passed to the task only when you give them to -Install.
+              -EnableAgy / -AgyAutoStart / -Notify are passed to the task only when you give them to -Install.
               Runs only while you are logged on (Interactive, not elevated), so the DPAPI-protected config can be
               decrypted (same Windows user) and no password is stored in Task Scheduler.
               No time limit; a second copy is not started while one runs; restarted up to 3 times (every
@@ -27,6 +27,14 @@
               (-Install only, optional; requires -EnableGpt) GPT jobs start without local approval.
               WARNING: Codex's sandbox can READ files outside the workspace, so anyone holding a token could
               then have GPT read other files your Windows user can read (credentials too).
+  -EnableAgy  (-Install only, optional) Also enable the Antigravity CLI (engine="agy", Gemini) worker in the task.
+              agy jobs then wait for local approval with job_admin.py unless -AgyAutoStart is also given.
+              The task finds agy through MCP_AGY_PATH (absolute path; set it as a user environment variable) or
+              agy on PATH.
+  -AgyAutoStart
+              (-Install only, optional; requires -EnableAgy) agy jobs start without local approval.
+              WARNING: the Antigravity CLI may READ files outside the workspace, so anyone holding a token could
+              then have it read other files your Windows user can read.
   -Notify     (-Install only, optional) Windows toast notifications (start-public.ps1 -Notify,
               MCP_NOTIFY_ENABLED=1): a job waits for local approval, or a job that took 30 s or more succeeded,
               failed or expired. Only state, engine / mode, label, job_id prefix, reason and duration are shown.
@@ -36,6 +44,8 @@
   .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -Notify
   .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -EnableGpt
   .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -EnableGpt -GptAutoStart
+  .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -EnableAgy
+  .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -EnableAgy -AgyAutoStart
   .\autostart.ps1 -Status
   .\autostart.ps1 -Uninstall
 #>
@@ -47,6 +57,8 @@ param(
     [string] $WorkspaceRoot = '',
     [switch] $EnableGpt,
     [switch] $GptAutoStart,
+    [switch] $EnableAgy,
+    [switch] $AgyAutoStart,
     [switch] $Notify
 )
 
@@ -90,16 +102,20 @@ function Get-Listeners {
 
 $selected = @($Install, $Uninstall, $Status) | Where-Object { $_ }
 if (@($selected).Count -ne 1) {
-    Write-Host 'Usage: .\autostart.ps1 -Install -WorkspaceRoot C:\workspace [-EnableGpt [-GptAutoStart]] [-Notify] | -Uninstall | -Status'
+    Write-Host 'Usage: .\autostart.ps1 -Install -WorkspaceRoot C:\workspace [-EnableGpt [-GptAutoStart]] [-EnableAgy [-AgyAutoStart]] [-Notify] | -Uninstall | -Status'
     Write-Host '  (specify exactly one of -Install / -Uninstall / -Status; see Get-Help .\autostart.ps1 -Detailed)'
     exit 2
 }
-if (($EnableGpt -or $GptAutoStart -or $Notify) -and -not $Install) {
-    Write-Host '-EnableGpt / -GptAutoStart / -Notify can only be used with -Install.'
+if (($EnableGpt -or $GptAutoStart -or $EnableAgy -or $AgyAutoStart -or $Notify) -and -not $Install) {
+    Write-Host '-EnableGpt / -GptAutoStart / -EnableAgy / -AgyAutoStart / -Notify can only be used with -Install.'
     exit 2
 }
 if ($GptAutoStart -and -not $EnableGpt) {
     Write-Host '-GptAutoStart requires -EnableGpt (for example: -Install -WorkspaceRoot C:\workspace -EnableGpt -GptAutoStart).'
+    exit 2
+}
+if ($AgyAutoStart -and -not $EnableAgy) {
+    Write-Host '-AgyAutoStart requires -EnableAgy (for example: -Install -WorkspaceRoot C:\workspace -EnableAgy -AgyAutoStart).'
     exit 2
 }
 
@@ -124,6 +140,8 @@ if ($Install) {
     $switchArgs = ''
     if ($EnableGpt) { $switchArgs += '-EnableGpt ' }
     if ($GptAutoStart) { $switchArgs += '-GptAutoStart ' }
+    if ($EnableAgy) { $switchArgs += '-EnableAgy ' }
+    if ($AgyAutoStart) { $switchArgs += '-AgyAutoStart ' }
     if ($Notify) { $switchArgs += '-Notify ' }
     $arguments = ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -WorkspaceRoot "{1}" ' +
                   '{2}-LogFile "{3}"') -f $StartScript, $ws, $switchArgs, $LogFile
@@ -152,6 +170,14 @@ if ($Install) {
         Write-Host '  GPT       : enabled, jobs wait for local approval (job_admin.py approve <job_id>)'
     } else {
         Write-Host '  GPT       : disabled (Claude Code only; add -EnableGpt to enable it)'
+    }
+    if ($AgyAutoStart) {
+        Write-Host '  agy       : enabled, auto-start (no local approval)'
+        Write-Host '  WARNING   : -AgyAutoStart is on: agy jobs start without approval and may read files outside the workspace.' -ForegroundColor Yellow
+    } elseif ($EnableAgy) {
+        Write-Host '  agy       : enabled, jobs wait for local approval (job_admin.py approve <job_id>)'
+    } else {
+        Write-Host '  agy       : disabled (add -EnableAgy to enable the Antigravity CLI)'
     }
     if ($Notify) {
         Write-Host '  notify    : on (Windows toast: approval needed; jobs of 30 s or more succeeded / failed / expired)'

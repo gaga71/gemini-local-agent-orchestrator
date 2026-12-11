@@ -88,9 +88,11 @@ SSE なし）で、バッチリクエストは拒否します。ツールの結�
 | `MCP_JOBS_ENABLED=1` のみ | ダミープロジェクトのジョブ（検証用） | `read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`。すべてのジョブに `job_admin.py approve` が必要 |
 | `MCP_WORKSPACE_ROOT=<folder>` | **直接編集モード**（通常の利用） | 全 13 ツール：`read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`、`job_wait`、`job_revert`、`workspace_list`、`workspace_read`、`workspace_search`、`action_list`、`action_run`、`model_list` |
 
-`MCP_GPT_ENABLED=1` で `engine` 引数が加わります。直接編集モードでは、Claude Code CLI のジョブ（`engine="claude"`）と
-アクションのジョブは自動で開始します。Codex CLI のジョブ（`engine="gpt"`）が自動で開始するのは `MCP_GPT_AUTO_START=1` のときだけで、それ以外は最大 30 分間
-`job_admin.py approve` を待ちます。
+`MCP_GPT_ENABLED=1` と `MCP_AGY_ENABLED=1` のどちらか（または両方）で `engine` 引数が加わります（候補は有効なエンジン
+だけで、`claude`・`gpt`・`agy` の順）。直接編集モードでは、Claude Code CLI のジョブ（`engine="claude"`）とアクションの
+ジョブは自動で開始します。Codex CLI のジョブ（`engine="gpt"`）は `MCP_GPT_AUTO_START=1`、Antigravity CLI のジョブ
+（`engine="agy"`）は `MCP_AGY_AUTO_START=1` のときだけ自動で開始し、それ以外は最大 30 分間 `job_admin.py approve` を
+待ちます。
 
 ## 4. ジョブ
 
@@ -148,7 +150,7 @@ stateDiagram-v2
 
 1. 作業フォルダのスナップショットを `.jobs\<id>\base` に取ります（比較専用。除外対象の名前と `outputs\` は対象外。
    上限は 5,000 ファイル / 100 MB。リンクやジャンクションはたどりません）。あわせて除外対象の名前（`.git`、`.claude`、
-   `.codex`、`.venv`、`venv`、`node_modules`、`.env*`、鍵ファイルなど）の指紋を取ります。使うのは相対名・種類・
+   `.codex`、`.gemini`、`.antigravity`、`.venv`、`venv`、`node_modules`、`.env*`、鍵ファイルなど）の指紋を取ります。使うのは相対名・種類・
    サイズ・更新時刻だけで、ファイルの中身は読みません。指紋はメモリ上にだけ持ちます。上限は 500,000 エントリで、
    超えると開始前に `workspace_too_large` で失敗します。
 2. 作業フォルダを `cwd` としてワーカーを起動し、固定の前置き文の後に指示文を **stdin** で渡します。
@@ -168,7 +170,7 @@ stateDiagram-v2
 | --- | --- | --- |
 | `instruction` | 1〜8000 文字。タブ・改行以外の制御文字は不可 | 必須 |
 | `mode` | `edit` / `research` | `edit`。`continue_from` 指定時は親ジョブの mode |
-| `engine` | `claude` / `gpt`（`MCP_GPT_ENABLED=1` のときのみ） | `continue_from` 指定時は親のエンジン。GPT 有効時の `research` は `gpt`。それ以外は `claude` |
+| `engine` | `claude` / `gpt`（`MCP_GPT_ENABLED=1` のときのみ）/ `agy`（`MCP_AGY_ENABLED=1` のときのみ） | `continue_from` 指定時は親のエンジン。GPT 有効時の `research` は `gpt`。それ以外は `claude` |
 | `model` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`。モデル ID または短縮名（モデル表で解決。4.7） | 4.7 を参照。同じエンジンでの継続は親の値を引き継ぐ |
 | `effort` | `low` / `medium` / `high` / `xhigh` / `max` | 4.7 を参照。同じエンジンでの継続は親の値を引き継ぐ |
 | `continue_from` | 32 桁の 16 進ジョブ ID | — |
@@ -255,6 +257,22 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
       [<thread_id>] -
 ```
 
+**Antigravity CLI**（`engine="agy"`、`MCP_AGY_ENABLED=1` / `-EnableAgy`）：
+
+```text
+agy --print --input-format text --output-format json --disable-slash-commands
+    edit:     --mode accept-edits --sandbox
+    research: --mode plan
+    --model <model> --effort <effort>
+    [--conversation <conversation_id>]
+```
+
+指示文は stdin で渡します。結果の 1 個の JSON（`conversation_id`、`status`、`response`、`error`、`duration_seconds`、
+`num_turns`、`usage`）からレポートを作ります。`response` がレポート本文、`conversation_id`（UUID 形式のみ）をセッション
+として記録し、同じエンジンでの `continue_from` で `--conversation` に渡します。`status == "SUCCESS"` かつ終了コード 0 の
+ときだけ成功で、それ以外は `error` をレポートに添えて失敗にします（`cli_reported_error` / `cli_failed`）。モデル名は
+報告されないので `model_mismatch` の照合はしません。
+
 組み込みの既定値（`models.json` で変更可。4.7）：
 
 | エンジン / mode | モデル | effort |
@@ -263,14 +281,17 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
 | claude / research | `claude-fable-5-2` | `high` |
 | gpt / edit | `gpt-6.1-sol` | `high` |
 | gpt / research | `gpt-6-luna` | `xhigh` |
+| agy / edit | `gemini-4-neon` | `high` |
+| agy / research | `gemini-4-neon` | `high` |
 
-両エンジン共通の起動の詳細：
+全エンジン共通の起動の詳細：
 
-- **実行ファイルの探索順:** `MCP_CLAUDE_PATH` / `MCP_CODEX_PATH`（絶対パス）→ 既定のインストール先
+- **実行ファイルの探索順:** `MCP_CLAUDE_PATH` / `MCP_CODEX_PATH` / `MCP_AGY_PATH`（絶対パス）→ 既定のインストール先
   （`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`、Codex CLI はスタンドアロン版の
-  `%CODEX_HOME%`/`%USERPROFILE%\.codex\packages\standalone\releases\<動作確認済みの版>\bin\codex.exe`）→ `PATH`。
+  `%CODEX_HOME%`/`%USERPROFILE%\.codex\packages\standalone\releases\<動作確認済みの版>\bin\codex.exe`。agy には無し）
+  → `PATH`（`.cmd` シムより `.exe` を優先）。
 - **バージョン確認:** 起動時に `--version` を実行します。動作確認済みの版（`jobs.py` の `CLAUDE_EXPECTED_VERSION`、
-  `CODEX_EXPECTED_VERSION`）と違っても**警告**を出すだけで、サーバーが起動を拒否するのは `--version` 自体が失敗した
+  `CODEX_EXPECTED_VERSION`、`AGY_EXPECTED_VERSION`）と違っても**警告**を出すだけで、サーバーが起動を拒否するのは `--version` 自体が失敗した
   ときだけです。実行ファイルの SHA-256 を起動時に記録し、ワーカー起動のたびに照合します（`cli_changed`）。
 - **プロセス:** 一時停止状態で作成し、`KILL_ON_JOB_CLOSE` 付きの Windows Job Object に入れてから再開します。シェルは
   使わず、コンソールウィンドウも出しません。取り消し・時間切れ・サーバー終了でプロセスツリーごと終了させます。
@@ -284,7 +305,7 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
 ブリッジのフォルダの `models.json`（`models.example.json` をコピーして作成。git 管理外。MCP からは書き換えできない）は
 `job_submit` / `model_list` のたびに読み直します（再起動不要）。無ければ組み込み表を使います（`claude`：
 `claude-opus-5-5` `opus`、`claude-fable-5-2` `fable`、`claude-sonnet-5-5` `sonnet`。`gpt`：`gpt-6.1-sol` `sol`、
-`gpt-6-luna` `luna`。既定値は 4.6）。読めない・形式が正しくない場合は警告をログに出し、組み込み表を使います。
+`gpt-6-luna` `luna`。`agy`：`gemini-4-neon` `neon`、`gemini-3.5-pro` `pro`。既定値は 4.6）。読めない・形式が正しくない場合は警告をログに出し、組み込み表を使います。
 
 ```json
 {"version": 1, "engines": {"claude": {"models": {"<モデル ID>": ["<短縮名>", ...]},
@@ -349,7 +370,7 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
 します。
 
 一覧・読み取り・検索・スナップショット・diff から除外するもの：ディレクトリ `.git .hg .svn .venv venv node_modules
-__pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pypirc .netrc .git-credentials`、拡張子
+__pycache__ .private .jobs .claude .codex .gemini .antigravity .ssh .aws`、ファイル `.npmrc .pypirc .netrc .git-credentials`、拡張子
 `.pem .key .pfx .p12 .dpapi`、`.env.example`・`.env.sample`・`.env.template` 以外の `.env*`。リンクとジャンクション
 は一覧には出ますが、たどりません。上限：一覧 1,000 件、読み取り 1 MB / 64,000 文字、検索 3,000 ファイル / 30 MB /
 5 秒 / 200 件。応答にルートの絶対パスは含めません。
@@ -446,9 +467,12 @@ MCP サーバーやツール名は公開しません。`action_run(name, text?, 
 | `MCP_WORKSPACE_ROOT` | 直接編集モードの作業フォルダ（`-WorkspaceRoot`） |
 | `MCP_GPT_ENABLED` | `1` で `engine="gpt"` を許可（`-EnableGpt`） |
 | `MCP_GPT_AUTO_START` | `1` で GPT ジョブを承認なしで開始（`-GptAutoStart`。上の 2 つが必要） |
+| `MCP_AGY_ENABLED` | `1` で `engine="agy"` を許可（`-EnableAgy`） |
+| `MCP_AGY_AUTO_START` | `1` で agy ジョブを承認なしで開始（`-AgyAutoStart`。`MCP_AGY_ENABLED=1` と `MCP_WORKSPACE_ROOT` が必要） |
 | `MCP_LOG_FILE` | 標準エラーをこのファイルに追記（`-LogFile`。5 MB で退避） |
 | `MCP_CLAUDE_PATH` | 任意。`claude.exe` の絶対パス（自分で設定する） |
 | `MCP_CODEX_PATH` | 任意。`codex.exe` の絶対パス（自分で設定する） |
+| `MCP_AGY_PATH` | 任意。`agy.exe` の絶対パス（自分で設定する。無ければ `PATH` 上の `agy`） |
 
 値が不正または不足している場合、サーバーは起動を拒否します（fail closed）。エラーメッセージには変数名だけを出し、
 値は出しません。`public_server.py --check-config` は、起動もトークン保存ファイルへのアクセスもせずに検証だけを

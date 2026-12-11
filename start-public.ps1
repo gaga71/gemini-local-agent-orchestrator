@@ -38,6 +38,17 @@
                 approval with job_admin.py even in direct-edit mode, unless -GptAutoStart is also given.
   -GptAutoStart With -EnableGpt and -WorkspaceRoot: GPT jobs also start without approval (MCP_GPT_AUTO_START=1).
                 Anyone holding a token could then have GPT read files outside the workspace (credentials too).
+  -EnableAgy    Also allow job_submit engine="agy" (MCP_AGY_ENABLED=1): Gemini via the Antigravity CLI
+                (agy --print, instruction on stdin, JSON result). Enables jobs too. Edit jobs run with
+                --mode accept-edits --sandbox; research jobs (direct-edit mode) with --mode plan (no writes).
+                continue_from on an agy job resumes it with --conversation <id>.
+                Default model: gemini-4-neon / high (models.json may override it).
+                The executable is MCP_AGY_PATH (absolute path, taken from your environment if set) or agy on PATH.
+                agy jobs (edit and research) need local approval with job_admin.py even in direct-edit mode,
+                unless -AgyAutoStart is also given.
+  -AgyAutoStart With -EnableAgy and -WorkspaceRoot: agy jobs also start without approval (MCP_AGY_AUTO_START=1).
+                The Antigravity CLI may read files outside the workspace, so anyone holding a token could then
+                have it read other files your Windows user can read.
   -Notify       Windows toast notifications for jobs (MCP_NOTIFY_ENABLED=1; off by default; needs jobs, e.g.
                 -WorkspaceRoot): when a job starts waiting for local approval, and when a job that took 30 s or
                 more succeeds, fails or expires (not when it is cancelled or the server stops). A toast shows only
@@ -55,11 +66,17 @@ param(
     [string] $WorkspaceRoot = '',
     [switch] $EnableGpt,
     [switch] $GptAutoStart,
+    [switch] $EnableAgy,
+    [switch] $AgyAutoStart,
     [switch] $Notify,
     [string] $LogFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($AgyAutoStart -and -not $EnableAgy) {
+    throw '-AgyAutoStart requires -EnableAgy (for example: -WorkspaceRoot C:\workspace -EnableAgy -AgyAutoStart).'
+}
 
 $Root = $PSScriptRoot
 $Python = Join-Path $Root '.venv\Scripts\python.exe'
@@ -69,7 +86,8 @@ $PublicPort = '8766'
 $McpEnvNames = @(
     'MCP_PUBLIC_BASE_URL', 'MCP_PUBLIC_PORT', 'MCP_OAUTH_CLIENT_ID', 'MCP_OAUTH_CLIENT_SECRET_SHA256',
     'MCP_OAUTH_REDIRECT_URIS', 'MCP_OPERATOR_PASSWORD_SCRYPT', 'MCP_JOBS_ENABLED', 'MCP_WORKSPACE_ROOT',
-    'MCP_GPT_ENABLED', 'MCP_GPT_AUTO_START', 'MCP_NOTIFY_ENABLED', 'MCP_LOG_FILE'
+    'MCP_GPT_ENABLED', 'MCP_GPT_AUTO_START', 'MCP_AGY_ENABLED', 'MCP_AGY_AUTO_START', 'MCP_NOTIFY_ENABLED',
+    'MCP_LOG_FILE'
 )
 
 function Read-ProtectedConfig([string] $Path) {
@@ -94,9 +112,11 @@ if (-not (Test-Path -LiteralPath $StorePath -PathType Leaf)) {
 }
 
 $config = Read-ProtectedConfig $StorePath
-$jobsFlag = if ($EnableJobs -or $WorkspaceRoot -or $EnableGpt) { '1' } else { '0' }
+$jobsFlag = if ($EnableJobs -or $WorkspaceRoot -or $EnableGpt -or $EnableAgy) { '1' } else { '0' }
 $gptFlag = if ($EnableGpt) { '1' } else { '0' }
 $gptAutoFlag = if ($GptAutoStart) { '1' } else { '0' }
+$agyFlag = if ($EnableAgy) { '1' } else { '0' }
+$agyAutoFlag = if ($AgyAutoStart) { '1' } else { '0' }
 $notifyFlag = if ($Notify) { '1' } else { '0' }
 $logPath = ''
 if ($LogFile) {
@@ -114,6 +134,8 @@ $values = [ordered]@{
     MCP_WORKSPACE_ROOT             = $WorkspaceRoot
     MCP_GPT_ENABLED                = $gptFlag
     MCP_GPT_AUTO_START             = $gptAutoFlag
+    MCP_AGY_ENABLED                = $agyFlag
+    MCP_AGY_AUTO_START             = $agyAutoFlag
     MCP_NOTIFY_ENABLED             = $notifyFlag
     MCP_LOG_FILE                   = $logPath
 }

@@ -35,11 +35,12 @@ flowchart LR
 
 ## できること
 
-1. **Gemini からローカルのコーディングエージェントを統括** — Claude Code CLI（`engine="claude"`）または Codex CLI
-   （`engine="gpt"`）に編集・調査ジョブを投入し、レポートと unified diff を受け取れます。短いジョブは `wait_sec`
-   （最大 45 秒）で同じ呼び出しの中で結果まで受け取れます。
+1. **Gemini からローカルのコーディングエージェントを統括** — Claude Code CLI（`engine="claude"`）・Codex CLI
+   （`engine="gpt"`）・Antigravity CLI（`engine="agy"`）に編集・調査ジョブを投入し、レポートと unified diff を受け取れます。
+   短いジョブは `wait_sec`（最大 45 秒）で同じ呼び出しの中で結果まで受け取れます。
 2. **追加承認なしで並行実行** — 編集 1 件 ＋ 調査 2 件 ＋ アクション 1 件まで同時に、自動で開始します
-   （Codex CLI のジョブは既定でローカルでの承認待ちです。`-GptAutoStart` については下の警告を参照）。
+   （Codex CLI と Antigravity CLI のジョブは既定でローカルでの承認待ちです。`-GptAutoStart` / `-AgyAutoStart` については
+   下の警告を参照）。
 3. **作業の連鎖と継続** — `continue_from` で同じエンジンならセッションを再開し、別エンジンなら引き継ぎ（handoff）
    ます。未完了のジョブを指定すると予約実行になり、親ジョブの成功後に自動で開始します。
 4. **自分のツールを呼び出す** — `action_admin.py`（`add-cli` / `add-http` / `add-mcp`）で登録したコマンド・
@@ -64,8 +65,8 @@ flowchart LR
 1. `python -m venv .venv` と `.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt`
 2. `tailscale funnel --bg 8766` を実行し、`https://<host>.<tailnet>.ts.net` を控える
 3. `.\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"`（対話入力。クライアントシークレットを控える）
-4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"`（Codex CLI も使うなら `-EnableGpt` を追加。Codex CLI のジョブは
-   `job_admin.py` での承認待ちになります）
+4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"`（Codex CLI も使うなら `-EnableGpt`、Antigravity CLI も使うなら
+   `-EnableAgy` を追加。これらのジョブは `job_admin.py` での承認待ちになります）
 5. Gemini に `https://<host>.<tailnet>.ts.net/mcp` でカスタム連携を追加し、`.\setup-public.ps1 -SetRedirect "<uri>"`
 6. サーバーを再起動し（停止してから手順 4 をもう一度実行）、Gemini で再度接続する
 
@@ -75,6 +76,15 @@ flowchart LR
 > トークンを持つ者が、あなたの Windows ユーザーが読める他のファイル（認証情報や、ブリッジ自身の `.private\`
 > フォルダを含む）を GPT に読ませ、レポートで返させることができるようになります。追加する前に
 > [SECURITY.md](SECURITY.md) を読んでください。
+> **`-AgyAutoStart`**（`-EnableAgy` が必須）は Antigravity CLI のジョブについて同じことをします。このブリッジは
+> Antigravity CLI も作業フォルダ内に閉じ込めないため、同じ警告が当てはまります。
+
+**Antigravity CLI（`engine="agy"`、`-EnableAgy`）。** 指示文を stdin で渡して `agy --print --input-format text
+--output-format json --disable-slash-commands` を実行します。`edit` は `--mode accept-edits --sandbox`、`research` は
+`--mode plan`（書き込みなし）を加えます。既定は `gemini-4-neon` / `high`（短縮名 `neon`・`pro`。`models.json` で変更可）。
+agy のジョブへの `continue_from` は `--conversation <conversation_id>` で再開します。実行ファイルは `MCP_AGY_PATH`
+（絶対パス）または `PATH` 上の `agy`。`status` が `SUCCESS` かつ終了コード 0 のときだけ成功です。
+`autostart.ps1 -Install` も同じ `-EnableAgy` / `-AgyAutoStart` を受け付けます。
 
 ## MCP ツール（直接編集モード、計 13 ツール）
 
@@ -96,7 +106,7 @@ flowchart LR
 
 モデル: 短縮名と既定値は `models.json`（`models.example.json` をコピーして作成。git 管理外）で決まり、無ければ組み込み表を
 使います。`job_submit` / `model_list` のたびに読み直すので再起動は不要です。表に無いモデル ID もそのまま通すため、新しい
-モデルにすぐ対応できます。もう一方のエンジンのモデル名は拒否します（`model_wrong_engine`）。Claude Code CLI が指定と違う
+モデルにすぐ対応できます。別のエンジンのモデル名は拒否します（`model_wrong_engine`）。Claude Code CLI が指定と違う
 モデルを報告した場合も、ジョブは成功のまま `warnings: ["model_mismatch"]` を付けます。
 
 `job_submit` / `action_run` の `wait_sec`（0〜45 秒、既定 0）は、同じ呼び出しの中でジョブを待ちます。時間内に終われば
