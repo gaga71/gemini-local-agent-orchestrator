@@ -12,10 +12,12 @@ usage: python jobs_selftest.py
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -2542,6 +2544,725 @@ def check_revert(tmp: Path, managers: List[jobs.JobManager]) -> None:
     check("a job whose snapshot (base) was modified -> not_revertable (base_modified); nothing written",
           info.get("state") == "succeeded" and payload.get("error") == "not_revertable"
           and payload.get("reason") == "base_modified" and read("f.txt") == "added by F\n", payload)
+
+
+# ---------------------------------------------------------------------------
+# 通知 (JobManager(notifier=...)・make_toast_notifier・notify.ps1・MCP_NOTIFY_ENABLED)
+# ---------------------------------------------------------------------------
+
+class NotifyRecorder:
+    """偽の notifier。受け取った (title, body) を順に記録する。fail に回数を入れると、その回数だけ例外を送出する。"""
+
+    def __init__(self, fail: int = 0) -> None:
+        self.items: List[Tuple[str, str]] = []
+        self.fail = fail
+        self.cond = threading.Condition()
+
+    def __call__(self, title: str, body: str) -> None:
+        with self.cond:
+            if self.fail > 0:
+                self.fail -= 1
+                raise RuntimeError("simulated notifier failure")
+            self.items.append((title, body))
+            self.cond.notify_all()
+
+    def wait_count(self, count: int, timeout: float = 20.0) -> List[Tuple[str, str]]:
+        """count 件届くまで (最大 timeout 秒) 待ち、その時点の記録の写しを返す。"""
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            while len(self.items) < count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.cond.wait(remaining)
+            return list(self.items)
+
+
+def stretch_running(jm: jobs.JobManager, job_id: str, seconds: float) -> bool:
+    """実行中のジョブの started_at を seconds 秒前へずらす (長時間かかったジョブを実際に待たずに作る)。"""
+    with jm._lock:
+        live = jm._active.get(job_id)
+        started = live.get("started_at") if live is not None else None
+        if live is None or live.get("state") != "running" or not isinstance(started, (int, float)):
+            return False
+        live["started_at"] = started - seconds
+        return True
+
+
+def check_notifications(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    """通知: 承認待ちはすぐ、notify_min_sec 以上かかった succeeded / failed / expired は終了時に通知し、短いジョブ・
+    クライアントの取消・gateway_shutdown は通知しない。通知には指示文・レポート・パスを入れない。notifier の例外・
+    キューの溢れでジョブ処理を止めない。make_toast_notifier の argv / stdin / env、notify.ps1、MCP_NOTIFY_ENABLED の
+    設定も確かめる (実際の PowerShell・トーストは使わない)。"""
+    import public_server as ps
+    from public_setup import make_scrypt_hash
+
+    # --- notify.ps1 (ASCII のみ。WinRT のトーストに XmlDocument のテキストノードで入れる) -------------------------
+    script = jobs.BASE_DIR / jobs.NOTIFY_SCRIPT
+    data = script.read_bytes() if script.is_file() else b""
+    check("notify.ps1 exists, is ASCII only, reads the JSON on stdin and shows a toast through "
+          "ToastNotificationManager with Windows.Data.Xml.Dom.XmlDocument text nodes under PowerShell's own "
+          "AppUserModelID (Windows PowerShell 5.1 only)",
+          bool(data) and all(b < 0x80 for b in data)
+          and all(part in data for part in (
+              b"[Console]::In.ReadToEnd()", b"ConvertFrom-Json", b"Windows.UI.Notifications.ToastNotificationManager",
+              b"Windows.Data.Xml.Dom.XmlDocument", b"CreateTextNode",
+              b"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe",
+              b"PSEdition -ne 'Desktop'")), len(data))
+
+    # --- make_toast_notifier: subprocess.run だけ差し替える (PowerShell は起動しない) ------------------------------
+    calls: List[Tuple[List[str], Dict[str, Any]]] = []
+    outcome: Dict[str, Any] = {}
+
+    def fake_run(argv: Any, **kwargs: Any) -> Any:
+        calls.append(([str(a) for a in argv], dict(kwargs)))
+        if isinstance(outcome.get("error"), BaseException):
+            raise outcome["error"]
+        return subprocess.CompletedProcess(argv, outcome.get("code", 0), b"", outcome.get("stderr", b""))
+
+    stub = types.SimpleNamespace(run=fake_run, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+                                 TimeoutExpired=subprocess.TimeoutExpired)
+    toast = jobs.make_toast_notifier()
+
+    def toast_call(code: int = 0, error: Optional[BaseException] = None,
+                   stderr: bytes = b"") -> Optional[BaseException]:
+        outcome.clear()
+        outcome.update(code=code, error=error, stderr=stderr)
+        real = jobs.subprocess
+        jobs.subprocess = stub  # type: ignore[assignment]
+        try:
+            toast("Job succeeded: claude/edit [\u6848\u4ef6A]", "job 0123abcd | took 1m 5s")
+        except Exception as exc:  # noqa: BLE001
+            return exc
+        finally:
+            jobs.subprocess = real  # type: ignore[assignment]
+        return None
+
+    ok = toast_call()
+    argv, kwargs = calls[-1] if calls else ([], {})
+    powershell = str(Path(os.environ["SYSTEMROOT"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    payload = kwargs.get("input")
+    try:
+        decoded = json.loads(payload.decode("ascii")) if isinstance(payload, bytes) else None
+    except (UnicodeDecodeError, ValueError):
+        decoded = None
+    check("make_toast_notifier: runs %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile "
+          "-NonInteractive -ExecutionPolicy Bypass -File <bridge>\\notify.ps1 (no shell, CREATE_NO_WINDOW, 15 s "
+          "timeout) with {title, body} as ASCII JSON on stdin (Japanese as \\uXXXX)",
+          ok is None and argv == [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                                  str(jobs.BASE_DIR / "notify.ps1")]
+          and kwargs.get("timeout") == jobs.NOTIFY_TIMEOUT_SEC == 15 and kwargs.get("shell") is False
+          and kwargs.get("creationflags") == jobs.CREATE_NO_WINDOW
+          and isinstance(payload, bytes) and payload.isascii() and b"\\u6848" in payload
+          and decoded == {"title": "Job succeeded: claude/edit [\u6848\u4ef6A]", "body": "job 0123abcd | took 1m 5s"},
+          (ok, argv, {k: v for k, v in kwargs.items() if k != "env"}))
+    env_names = [str(k).upper() for k in (kwargs.get("env") or {})]
+    check("make_toast_notifier: the PowerShell env drops MCP_* and secret-looking names (the gateway canaries) and "
+          "keeps SYSTEMROOT",
+          bool(env_names) and "SYSTEMROOT" in env_names
+          and not any(n.startswith("MCP_") or "API_KEY" in n or "SECRET" in n for n in env_names), env_names)
+    failures = [toast_call(code=1, stderr=b"notify.ps1: the toast could not be shown (System.Exception)\r\n"),
+                toast_call(error=subprocess.TimeoutExpired(["powershell.exe"], 15)),
+                toast_call(error=FileNotFoundError("missing"))]
+    check("make_toast_notifier: exit code != 0 / timeout / cannot start -> OSError with a short reason (the "
+          "notification thread logs and swallows it)",
+          isinstance(failures[0], OSError) and "exited with code 1" in str(failures[0])
+          and "could not be shown" in str(failures[0])
+          and isinstance(failures[1], OSError) and "did not finish" in str(failures[1])
+          and isinstance(failures[2], OSError) and "could not be started" in str(failures[2]),
+          [repr(f) for f in failures])
+    no_script = tmp / "notify-no-script"
+    no_script.mkdir()
+    try:
+        jobs.make_toast_notifier(no_script)
+        missing: Optional[str] = None
+    except jobs.JobSetupError as exc:
+        missing = str(exc)
+    check("make_toast_notifier: notify.ps1 missing -> JobSetupError (the server refuses to start)",
+          missing is not None and "notify.ps1" in missing, missing)
+
+    # --- MCP_NOTIFY_ENABLED (既定は無効。ジョブ有効時のみ) -----------------------------------------------------
+    env = {
+        ps.ENV_BASE_URL: "https://bridge.selftest.invalid", ps.ENV_CLIENT_ID: "selftest-client",
+        ps.ENV_CLIENT_SECRET_SHA256: hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest(),
+        ps.ENV_REDIRECT_URIS: "https://oauth-redirect.googleusercontent.com/r/selftest-dummy-id",
+        ps.ENV_PASSWORD: make_scrypt_hash(secrets.token_urlsafe(16), n=2**14),
+    }
+    unset, _ = ps.load_config({**env, ps.ENV_JOBS: "1"})
+    zero, _ = ps.load_config({**env, ps.ENV_JOBS: "1", ps.ENV_NOTIFY: "0"})
+    enabled, _ = ps.load_config({**env, ps.ENV_JOBS: "1", ps.ENV_NOTIFY: "1"})
+    _, errs_nojobs = ps.load_config({**env, ps.ENV_NOTIFY: "1"})
+    _, errs_bad = ps.load_config({**env, ps.ENV_JOBS: "1", ps.ENV_NOTIFY: "yes"})
+    check("MCP_NOTIFY_ENABLED: unset / 0 -> off (default), 1 with jobs -> on; 1 without jobs or another value -> "
+          "config error naming the variable",
+          unset is not None and not unset.notify_enabled and zero is not None and not zero.notify_enabled
+          and enabled is not None and enabled.notify_enabled
+          and any(e.startswith(ps.ENV_NOTIFY) for e in errs_nojobs)
+          and any(e.startswith(ps.ENV_NOTIFY) for e in errs_bad), (errs_nojobs, errs_bad))
+
+    # --- JobManager の通知 ----------------------------------------------------------------------------
+    fake_claude = tmp / "notify_fake_claude.py"
+    fake_claude.write_text(FAKE_SESSION_CLAUDE, encoding="utf-8")
+    fake_codex = tmp / "notify_fake_codex.py"
+    fake_codex.write_text(FAKE_SESSION_CODEX, encoding="utf-8")
+    fake_cli = tmp / "notify_fake_cli.py"
+    fake_cli.write_text(FAKE_CLI, encoding="utf-8")
+    claude = session_launcher(fake_claude, jobs.claude_argv)
+    codex = session_launcher(fake_codex, jobs.codex_argv)
+    dummy_worker = jobs.SubprocessLauncher([sys.executable, "-I", str(fake_cli)], jobs.build_child_env(os.environ))
+    ws = tmp / "notify-ws"
+    ws.mkdir()
+    (ws / "notes.txt").write_text("start\n", encoding="utf-8")
+    root = workspace.check_root(str(ws))
+
+    def new_manager(name: str, direct: bool = True, **kw: Any) -> jobs.JobManager:
+        kw.setdefault("models_path", tmp / "models-absent.json")  # 実際の models.json の有無に左右されない
+        if direct:  # Claude は自動開始、GPT は承認制 (gpt_auto_start なし)
+            jm = jobs.JobManager(claude, root=tmp / name, poll_interval=0.05, workspace_root=root,
+                                 gpt_launcher=codex, **kw)
+        else:
+            jm = jobs.JobManager(dummy_worker, root=tmp / name, poll_interval=0.05, **kw)
+        jm.prepare()
+        managers.append(jm)  # 最後に shutdown してロックを解放する
+        jm.start()
+        return jm
+
+    def send(jm: jobs.JobManager, **args: Any) -> Tuple[str, bool, Dict[str, Any]]:
+        payload, is_error = tool(jm, "job_submit", args)
+        return str(payload.get("job_id") or ""), is_error, payload
+
+    def release(name: str) -> None:
+        """stdin に "WAIT:<name>" を含むワーカーを先へ進める。"""
+        (tmp / f"{name}.go").write_text("go", encoding="ascii")
+
+    silent = new_manager("notify-off")
+    silent._notify("title", "body")
+    check("without a notifier: no notification thread is started and nothing is queued",
+          silent.notifier is None and silent._notify_thread is None and silent._notify_queue.empty())
+
+    rec = NotifyRecorder()
+    n = new_manager("notify-direct", notifier=rec)
+    check("with a notifier: start() runs one daemon notification thread; notify_min_sec defaults to 30 s",
+          n._notify_thread is not None and n._notify_thread.is_alive() and n._notify_thread.daemon
+          and n.notify_min_sec == jobs.NOTIFY_MIN_SEC == 30.0)
+    marker = "NOTIFY-INSTRUCTION-MARKER-7f3a"
+    label = "\u901a\u77e5\u30c6\u30b9\u30c8"  # 通知テスト
+
+    # 承認待ち (直接編集モードの GPT): 時間に関係なくすぐ通知する。承認待ちの取消は通知しない
+    ja, err_a, _ = send(n, instruction=f"EDIT {marker} needs approval", engine="gpt", label=label)
+    items = rec.wait_count(1)
+    check("job waiting for approval (gpt in direct mode) -> notified at once: 'Approval needed: gpt/edit [label]', "
+          "body = job_id prefix only",
+          not err_a and len(items) == 1 and items[0] == (f"Approval needed: gpt/edit [{label}]", f"job {ja[:8]}"),
+          items)
+    tool(n, "job_cancel", {"job_id": ja})
+
+    # 短いジョブ (30 秒未満) は通知しない。長いジョブ (started_at を 75 秒前へずらす) の成功は通知する
+    js, _, _ = send(n, instruction=f"EDIT {marker} short", label=label)
+    short = wait_for(n, js, jobs.TERMINAL)
+    jl, _, _ = send(n, instruction=f"EDIT {marker} WAIT:ntf-long", label=label)
+    wait_for(n, jl, {"running"})
+    stretched = stretch_running(n, jl, 75)
+    release("ntf-long")
+    long_info = wait_for(n, jl, jobs.TERMINAL)
+    items = rec.wait_count(2)
+    body = items[1][1] if len(items) > 1 else ""
+    check("short job (< 30 s) and the cancelled pending job -> not notified; a job that took >= 30 s and succeeded "
+          "-> 'Job succeeded: claude/edit [label]' with 'job <8 hex> | took 1m 1Xs' (no reason)",
+          short.get("state") == "succeeded" and stretched and long_info.get("state") == "succeeded"
+          and len(items) == 2 and items[1][0] == f"Job succeeded: claude/edit [{label}]"
+          and re.fullmatch(rf"job {jl[:8]} \| took 1m 1[5-9]s", body) is not None,
+          (short.get("state"), long_info.get("state"), stretched, items))
+
+    # 実行中の取消 (長時間) も通知しない: 次の長いジョブの通知が 3 件目になる (通知は 1 本のスレッドが順に送る)
+    jc, _, _ = send(n, instruction=f"EDIT {marker} WAIT:ntf-cancel", label=label)
+    wait_for(n, jc, {"running"})
+    stretch_running(n, jc, 75)
+    tool(n, "job_cancel", {"job_id": jc})
+    cancelled = wait_for(n, jc, jobs.TERMINAL)
+    jl2, _, _ = send(n, instruction=f"EDIT {marker} WAIT:ntf-long2")
+    wait_for(n, jl2, {"running"})
+    stretch_running(n, jl2, 3700)
+    release("ntf-long2")
+    wait_for(n, jl2, jobs.TERMINAL)
+    items = rec.wait_count(3)
+    check("running job cancelled by the client after >= 30 s -> not notified; the next long job is the 3rd "
+          "notification (no label -> no [label]; over an hour shown as '1h 1m')",
+          cancelled.get("state") == "cancelled" and len(items) == 3
+          and items[2][0] == "Job succeeded: claude/edit"
+          and re.fullmatch(rf"job {jl2[:8]} \| took 1h 1m", items[2][1]) is not None, items)
+    texts = " ".join(f"{t} {b}" for t, b in items)
+    check("notifications carry no instruction text, report text or local path",
+          marker not in texts and "fake" not in texts.lower() and str(ws) not in texts and str(tmp) not in texts
+          and "\\" not in texts and "<workspace>" not in texts, texts)
+
+    # 予約中のジョブは提出時に通知せず、解放されて承認待ちになったときに通知する
+    rec_s = NotifyRecorder()
+    s = new_manager("notify-sched", notifier=rec_s)
+    jp, _, _ = send(s, instruction="EDIT WAIT:ntf-parent")
+    wait_for(s, jp, {"running"})
+    jch, err_ch, pch = send(s, instruction="EDIT scheduled gpt child", engine="gpt", continue_from=jp)
+    time.sleep(0.3)
+    before = list(rec_s.items)
+    release("ntf-parent")
+    wait_for(s, jp, jobs.TERMINAL)
+    items_s = rec_s.wait_count(1)
+    child = get(s, jch)
+    check("scheduled job: no notice while it waits for its parent; released into approval (gpt) -> "
+          "'Approval needed: gpt/edit'; the short parent itself -> not notified",
+          not err_ch and pch.get("scheduled_after") == jp and before == [] and child.get("state") == "pending"
+          and items_s == [("Approval needed: gpt/edit", f"job {jch[:8]}")], (pch, before, items_s))
+    tool(s, "job_cancel", {"job_id": jch})
+
+    # ゲートウェイの停止 (gateway_shutdown) は通知しない。承認待ちの調査ジョブは提出時の 1 回だけ
+    jd, _, _ = send(n, instruction=f"EDIT {marker} WAIT:ntf-never", label=label)
+    wait_for(n, jd, {"running"})
+    stretch_running(n, jd, 75)
+    jr, err_r, _ = send(n, instruction=f"{marker} research while stopping", engine="gpt", mode="research")
+    items = rec.wait_count(4)
+    n.shutdown(timeout=30)
+    after = list(rec.items)
+    stopped = [jobs.read_json(n.root / j / "job.json") or {} for j in (jd, jr)]
+    check("gateway shutdown: the long running job and the pending research job end failed (gateway_shutdown) and are "
+          "not notified (only the research job's approval notice at submit); the notification thread stops",
+          not err_r and len(items) == 4 and items[3] == ("Approval needed: gpt/research", f"job {jr[:8]}")
+          and after == items
+          and all(st.get("state") == "failed" and st.get("reason") == "gateway_shutdown" for st in stopped)
+          and n._notify_thread is not None and not n._notify_thread.is_alive(),
+          (after, [(st.get("state"), st.get("reason")) for st in stopped]))
+
+    # 失敗 (reason 付き): run_timeout を短くし、notify_min_sec を 1 秒にしたマネージャ
+    rec_t = NotifyRecorder()
+    t = new_manager("notify-timeout", notifier=rec_t, run_timeout=1.5, notify_min_sec=1.0)
+    jt, _, _ = send(t, instruction="EDIT WAIT:ntf-timeout")
+    timed = wait_for(t, jt, jobs.TERMINAL)
+    items_t = rec_t.wait_count(1)
+    check("a job that failed after >= notify_min_sec -> 'Job failed: claude/edit' with 'job <8 hex> | reason: "
+          "timeout | took Ns'",
+          timed.get("state") == "failed" and timed.get("reason") == "timeout" and len(items_t) == 1
+          and items_t[0][0] == "Job failed: claude/edit"
+          and re.fullmatch(rf"job {jt[:8]} \| reason: timeout \| took \d+s", items_t[0][1]) is not None,
+          (timed.get("state"), timed.get("reason"), items_t))
+
+    # 期限切れ (ダミーモード・承認されなかった): 承認待ちの通知と expired の通知 (所要時間は提出から)
+    rec_e = NotifyRecorder()
+    e = new_manager("notify-expire", direct=False, notifier=rec_e, approval_ttl=1, notify_min_sec=0.5)
+    je, _, _ = submit(e, "EDIT never approved")
+    expired = wait_for(e, je, jobs.TERMINAL, 15)
+    items_e = rec_e.wait_count(2)
+    check("dummy mode: approval notice at submit, then 'Job expired: claude/edit' with reason approval_timeout "
+          "(a job that never started counts from its submission)",
+          expired.get("state") == "expired" and len(items_e) == 2
+          and items_e[0] == ("Approval needed: claude/edit", f"job {je[:8]}")
+          and items_e[1][0] == "Job expired: claude/edit"
+          and re.fullmatch(rf"job {je[:8]} \| reason: approval_timeout \| took \d+s", items_e[1][1]) is not None,
+          items_e)
+
+    # notifier の例外は握りつぶし (ログに 1 行)、ジョブ処理も次の通知も止めない
+    rec_f = NotifyRecorder(fail=1)
+    fm = new_manager("notify-fail", direct=False, notifier=rec_f)
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        j1, _, _ = submit(fm, "EDIT first")
+        tool(fm, "job_cancel", {"job_id": j1})
+        j2, err2, _ = submit(fm, "EDIT second")
+        items_f = rec_f.wait_count(1)
+    check("a notifier that raises: the error is swallowed with one log line, jobs keep working and the next "
+          "notification is delivered",
+          not err2 and items_f == [("Approval needed: claude/edit", f"job {j2[:8]}")]
+          and "notification could not be shown: RuntimeError" in buf.getvalue(), (items_f, buf.getvalue()[-500:]))
+    tool(fm, "job_cancel", {"job_id": j2})
+
+    # 送信待ちは NOTIFY_QUEUE_MAX 件まで。溢れた分は捨て、例外にしない
+    gate = threading.Event()
+    seen: List[str] = []
+
+    def slow(title: str, body: str) -> None:
+        seen.append(title)
+        gate.wait(15)
+
+    q = new_manager("notify-queue", direct=False, notifier=slow)
+    total = jobs.NOTIFY_QUEUE_MAX + 20
+    for i in range(total):
+        q._notify(f"n{i}", "body")
+    queued, dropped = q._notify_queue.qsize(), q._notify_dropped
+    gate.set()
+    deadline = time.monotonic() + 15
+    while len(seen) < total - dropped and time.monotonic() < deadline:
+        time.sleep(0.02)
+    order = [int(name[1:]) for name in seen]
+    check(f"notification queue holds at most {jobs.NOTIFY_QUEUE_MAX}: the overflow is dropped without an error, the "
+          "rest is delivered oldest first",
+          queued <= jobs.NOTIFY_QUEUE_MAX == 50 and dropped >= total - jobs.NOTIFY_QUEUE_MAX - 1
+          and len(seen) == total - dropped and order == sorted(order), (queued, dropped, len(seen)))
+
+
+# ---------------------------------------------------------------------------
+# EngineSpec (ENGINE_SPECS が唯一の定義元。偽の第 3 エンジンを同じインターフェースで登録して動かす)
+# ---------------------------------------------------------------------------
+
+FAKE_ENGINE_PREAMBLE = "[fake engine] Answer the question below without changing any file.\n--- question ---\n"
+
+# 偽の第 3 エンジンの CLI。1 行 1 JSON: {"progress": ...} を途中で出し、最後に {"final": ..., "model", "session"}。
+# stdin に "WAIT:<名前>" があれば、この偽 CLI と同じフォルダに <名前>.go ができるまで待つ。
+FAKE_THIRD_ENGINE = r'''
+import json, os, sys, time
+args = sys.argv[1:]
+text = sys.stdin.buffer.read().decode("utf-8")
+def opt(name):
+    return args[args.index(name) + 1] if name in args[:-1] else None
+def say(obj):
+    sys.stdout.buffer.write((json.dumps(obj) + "\n").encode("ascii"))
+    sys.stdout.buffer.flush()
+say({"progress": "reading " + os.getcwd()})
+if "WAIT:" in text:
+    flag = os.path.join(os.path.dirname(os.path.abspath(__file__)), text.split("WAIT:", 1)[1].split()[0] + ".go")
+    deadline = time.time() + 120
+    while not os.path.exists(flag) and time.time() < deadline:
+        time.sleep(0.05)
+say({"progress": "answering"})
+if "QUOTA" in text:
+    say({"final": "Sorry, you hit the Quota Wall. Try again later.", "error": True})
+    sys.exit(3)
+model = "some-other-model" if "WRONGMODEL" in text else (opt("--model") or "unknown")
+say({"final": json.dumps({"argv": args, "stdin": text}), "model": model,
+     "session": opt("--resume") or opt("--session-id")})
+'''
+
+
+def fake_engine_argv(exe: str, task: str, session_id: Optional[str], resume: bool,
+                     model: Optional[str] = None, effort: Optional[str] = None) -> List[str]:
+    """偽の第 3 エンジンの argv (EngineSpec.argv と同じ形)。調査 (research) だけを扱う。"""
+    if task != jobs.TASK_RESEARCH:
+        raise jobs.JobFailure("mode_unavailable")
+    checked_model = jobs.valid_model(model or "fake-model-1")
+    checked_effort = jobs.valid_effort(effort or "low")
+    if checked_model is None:
+        raise jobs.JobFailure("model_invalid")
+    if checked_effort is None:
+        raise jobs.JobFailure("effort_invalid")
+    argv = [exe, "ask", "--model", checked_model, "--effort", checked_effort]
+    if session_id is not None or resume:
+        sid = jobs.valid_session_id(session_id)
+        if sid is None:
+            raise jobs.JobFailure("resume_failed" if resume else "session_invalid")
+        argv += ["--resume", sid] if resume else ["--session-id", sid]
+    return argv
+
+
+def _fake_engine_events(stdout: bytes) -> List[Dict[str, Any]]:
+    events: List[Dict[str, Any]] = []
+    for line in stdout.decode("utf-8", "replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def fake_engine_output(stdout: bytes) -> Optional[Dict[str, Any]]:
+    """偽の第 3 エンジンの出力 -> レポート (EngineSpec.parse_output と同じ形)。"""
+    final = next((e for e in reversed(_fake_engine_events(stdout)) if "final" in e), None)
+    if final is None:
+        return None
+    error = final.get("error") is True
+    model = final.get("model")
+    return {"subtype": "error" if error else "success", "is_error": error, "num_turns": 1, "duration_ms": None,
+            "models_used": [model] if isinstance(model, str) else [], "result": str(final.get("final")),
+            "session_id": jobs.valid_session_id(final.get("session"))}
+
+
+def fake_engine_progress(stdout: bytes) -> Dict[str, Any]:
+    """実行中の偽の第 3 エンジンの出力 -> 進捗 (EngineSpec.parse_progress と同じ形)。"""
+    steps = [str(e["progress"]) for e in _fake_engine_events(stdout) if "progress" in e]
+    return {"events": len(steps), "commands_run": 0, "last_message": steps[-1] if steps else None}
+
+
+def check_engine_specs(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    """EngineSpec: ENGINE_SPECS が唯一の定義元 (ENGINES・engine の候補・各属性)。JobManager の新しい引数
+    (launchers / auto_start_engines) が従来の gpt_launcher / gpt_auto_start と同じに動くこと。偽の第 3 エンジン "fake" を
+    ENGINE_SPECS と同じインターフェースで登録すると、起動前チェック・提出・実行・進捗・セッション再開・handoff・
+    model_mismatch・使用上限・model_list・承認要否がコードの変更なしに動くこと。"""
+    specs = jobs.ENGINE_SPECS
+    c, g = specs.get("claude"), specs.get("gpt")
+    try:
+        specs["claude"].label = "changed"  # type: ignore[misc]
+        frozen = False
+    except dataclasses.FrozenInstanceError:
+        frozen = True
+    check("ENGINE_SPECS is the single definition: ENGINES == tuple(ENGINE_SPECS) == ('claude', 'gpt'), each entry a "
+          "frozen EngineSpec named after its key; the job_submit engine enum comes from it",
+          jobs.ENGINES == tuple(specs) == ("claude", "gpt") and frozen
+          and all(isinstance(spec, jobs.EngineSpec) and spec.name == name for name, spec in specs.items())
+          and jobs.ENGINE_PROPERTY.get("enum") == ["claude", "gpt"], (jobs.ENGINES, frozen))
+    check("EngineSpec claude: Claude Code / MCP_CLAUDE_PATH / tested version, claude_executable + claude_argv + "
+          "parse_cli_output, no progress, preambles (dummy edit, direct edit, direct research), edit + research, "
+          "session preassign, auto-start by default, reports models, no usage-limit marker, its own env names",
+          c is not None and c.label == "Claude Code" and c.path_env == "MCP_CLAUDE_PATH"
+          and c.expected_version == jobs.CLAUDE_EXPECTED_VERSION and c.locate is jobs.claude_executable
+          and c.argv is jobs.claude_argv and c.parse_output is jobs.parse_cli_output and c.parse_progress is None
+          and c.preamble(False, "edit") == jobs.WORKER_PREAMBLE and c.preamble(True, "edit") == jobs.DIRECT_PREAMBLE
+          and c.preamble(True, "research") == jobs.CLAUDE_RESEARCH_PREAMBLE and c.preamble(False, "research") is None
+          and c.tasks == frozenset({"edit", "research"}) and c.session == jobs.SESSION_PREASSIGN
+          and c.approval_default is False and c.reports_models is True and c.usage_limit_marker is None
+          and c.env_allow == ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH"), c)
+    check("EngineSpec gpt: Codex CLI / MCP_CODEX_PATH / tested version, codex_executable + codex_argv + "
+          "parse_codex_output + codex_progress, preambles (research = RESEARCH_PREAMBLE), session reported, approval "
+          "by default, no model reports, usage-limit marker 'usage limit' -> gpt_usage_limit, env CODEX_HOME",
+          g is not None and g.label == "Codex CLI" and g.path_env == "MCP_CODEX_PATH"
+          and g.expected_version == jobs.CODEX_EXPECTED_VERSION and g.locate is jobs.codex_executable
+          and g.argv is jobs.codex_argv and g.parse_output is jobs.parse_codex_output
+          and g.parse_progress is jobs.codex_progress
+          and g.preamble(False, "edit") == jobs.WORKER_PREAMBLE and g.preamble(True, "edit") == jobs.DIRECT_PREAMBLE
+          and g.preamble(True, "research") == jobs.RESEARCH_PREAMBLE and g.preamble(False, "research") is None
+          and g.tasks == frozenset({"edit", "research"}) and g.session == jobs.SESSION_REPORTED
+          and g.approval_default is True and g.reports_models is False and g.usage_limit_marker == "usage limit"
+          and g.usage_limit_reason == "gpt_usage_limit" and g.env_allow == ("CODEX_HOME",), g)
+    claude_out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "from claude",
+                             "modelUsage": {"claude-opus-5-5": {}}}).encode("ascii")
+    codex_out = (b'{"type":"thread.started","thread_id":"x"}\n{"type":"item.completed","item":{"type":'
+                 b'"agent_message","text":"from codex"}}\n{"type":"turn.completed"}\n')
+    check("parse_worker_output goes through EngineSpec.parse_output (an unknown engine name is read as Claude, as "
+          "before)",
+          (jobs.parse_worker_output("claude", claude_out) or {}).get("result") == "from claude"
+          and (jobs.parse_worker_output("gpt", codex_out) or {}).get("result") == "from codex"
+          and (jobs.parse_worker_output("nope", claude_out) or {}).get("result") == "from claude")
+    source = {"PATH": r"C:\Windows\System32", "SystemRoot": r"C:\Windows", "CLAUDE_CONFIG_DIR": "c",
+              "CLAUDE_CODE_GIT_BASH_PATH": "b", "CODEX_HOME": "h", "MCP_JOBS_ENABLED": "1", "OPENAI_API_KEY": "k"}
+    both = jobs.build_child_env(source)
+    only_claude = jobs.build_child_env(source, c.env_allow if c else ())
+    only_codex = jobs.build_child_env(source, g.env_allow if g else ())
+    check("child env = common allowlist + EngineSpec.env_allow (without extra: every engine's names, as before); "
+          "MCP_* and API keys never",
+          {"PATH", "SYSTEMROOT", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "CODEX_HOME"} <= set(both)
+          and "CLAUDE_CONFIG_DIR" in only_claude and "CODEX_HOME" not in only_claude
+          and "CODEX_HOME" in only_codex and "CLAUDE_CONFIG_DIR" not in only_codex
+          and not any(k.startswith("MCP_") or "API_KEY" in k for env in (both, only_claude, only_codex) for k in env),
+          (sorted(both), sorted(only_claude), sorted(only_codex)))
+    bad_specs: List[Optional[str]] = []
+    for change in ({"name": "Bad"}, {"name": "action"}, {"session": "sometimes"}, {"tasks": frozenset()},
+                   {"tasks": frozenset({"review"})}):
+        try:
+            dataclasses.replace(c, **change)  # type: ignore[arg-type]
+            bad_specs.append(None)
+        except ValueError as exc:
+            bad_specs.append(str(exc))
+    check("EngineSpec refuses a bad name / 'action' / an unknown session kind / empty or unknown tasks",
+          all(bad_specs), bad_specs)
+    try:
+        jobs.check_engine_environment("nope")
+        unknown_engine: Optional[str] = None
+    except jobs.JobSetupError as exc:
+        unknown_engine = str(exc)
+    check("check_engine_environment refuses an engine that is not in ENGINE_SPECS",
+          unknown_engine is not None and "nope" in unknown_engine, unknown_engine)
+
+    # --- JobManager: launchers / auto_start_engines と従来の gpt_launcher / gpt_auto_start --------------------
+    never_c, never_g = NeverLauncher(), NeverLauncher()
+    old = jobs.JobManager(never_c, root=tmp / "spec-old", gpt_launcher=never_g, gpt_auto_start=True)
+    new = jobs.JobManager(never_c, root=tmp / "spec-new", launchers={"gpt": never_g},
+                          auto_start_engines={"claude", "gpt"})
+    plain = jobs.JobManager(never_c, root=tmp / "spec-plain", gpt_launcher=never_g)
+    only = jobs.JobManager(never_c, root=tmp / "spec-only")
+    check("JobManager(launchers=, auto_start_engines=) == the old gpt_launcher= / gpt_auto_start= (same launchers, "
+          "auto-start set, gpt_enabled / gpt_auto_start); default auto-start = engines without approval_default "
+          "(claude); job_submit takes engine only when another engine is enabled",
+          old.launchers == new.launchers == {"claude": never_c, "gpt": never_g}
+          and old.auto_start_engines == new.auto_start_engines == frozenset({"claude", "gpt"})
+          and old.gpt_auto_start and new.gpt_auto_start and old.gpt_enabled and new.gpt_enabled
+          and plain.auto_start_engines == frozenset({"claude"}) and not plain.gpt_auto_start and plain.gpt_enabled
+          and "engine" in (plain.tool_arguments("job_submit") or (set(), set()))[1]
+          and "engine" not in (only.tool_arguments("job_submit") or (set(), set()))[1]
+          and only.launchers == {"claude": never_c} and not only.multi_engine and not only.gpt_enabled,
+          (old.auto_start_engines, new.auto_start_engines, plain.auto_start_engines))
+    refused: List[bool] = []
+    for kw in ({"launchers": {"agy": never_g}}, {"gpt_launcher": never_g, "launchers": {"gpt": NeverLauncher()}},
+               {"auto_start_engines": {"claude", "nope"}}):
+        try:
+            jobs.JobManager(never_c, root=tmp / "spec-bad", **kw)  # type: ignore[arg-type]
+            refused.append(False)
+        except ValueError:
+            refused.append(True)
+    check("JobManager refuses an unknown engine in launchers / auto_start_engines and the same engine given twice",
+          all(refused), refused)
+
+    # --- 偽の第 3 エンジンを登録する (モデル表の組み込み表にも既定値を足す) ---------------------------------------
+    fake_script = tmp / "fake_third_engine.py"
+    fake_script.write_text(FAKE_THIRD_ENGINE, encoding="utf-8")
+    fake_exe = tmp / "fake-engine-bin" / "fake-engine.exe"
+    fake_exe.parent.mkdir()
+    fake_exe.write_bytes(b"stand-in for the fake engine CLI (never executed)\n")
+    fake_spec = jobs.EngineSpec(
+        name="fake", label="Fake Engine CLI", path_env="MCP_FAKE_ENGINE_PATH", expected_version="9.9.9",
+        locate=lambda: fake_exe, argv=fake_engine_argv, parse_output=fake_engine_output,
+        parse_progress=fake_engine_progress,
+        preambles=types.MappingProxyType({("direct", "research"): FAKE_ENGINE_PREAMBLE}),
+        tasks=frozenset({"research"}), session=jobs.SESSION_PREASSIGN, approval_default=True,
+        reports_models=True, usage_limit_marker="quota wall", env_allow=("FAKE_ENGINE_HOME",),
+    )
+    jobs.ENGINE_SPECS["fake"] = fake_spec
+    jobs.BUILTIN_MODELS["fake"] = {"models": {"fake-model-1": ["fm1"], "fake-model-2": []},
+                                   "defaults": {"research": ("fake-model-1", "low")}}
+    try:
+        _check_fake_engine(tmp, managers, fake_exe, fake_script)
+    finally:
+        jobs.ENGINE_SPECS.pop("fake", None)
+        jobs.BUILTIN_MODELS.pop("fake", None)
+
+
+def _check_fake_engine(tmp: Path, managers: List[jobs.JobManager], fake_exe: Path, fake_script: Path) -> None:
+    """check_engine_specs の続き (偽の第 3 エンジン "fake" を ENGINE_SPECS に登録した状態で呼ぶ)。"""
+    # --- 起動前チェック (subprocess.run だけ差し替える。実際の CLI は起動しない) -------------------------------
+    calls: List[List[str]] = []
+
+    def fake_run(argv: Any, **kwargs: Any) -> Any:
+        calls.append([str(a) for a in argv])
+        return subprocess.CompletedProcess(argv, 0, b"fake-engine 9.9.9\n", b"")
+
+    stub = types.SimpleNamespace(run=fake_run, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+                                 TimeoutExpired=subprocess.TimeoutExpired)
+    checked: Any = None
+    with patched_env(FAKE_ENGINE_HOME="fake-home", CODEX_HOME="codex-home", CLAUDE_CONFIG_DIR="claude-config"):
+        real = jobs.subprocess
+        jobs.subprocess = stub  # type: ignore[assignment]
+        try:
+            checked = jobs.check_engine_environment("fake")
+        except jobs.JobSetupError as exc:
+            checked = exc
+        finally:
+            jobs.subprocess = real  # type: ignore[assignment]
+    sid = str(uuid.uuid4())
+    ok = isinstance(checked, jobs.SubprocessLauncher)
+    check("check_engine_environment works for a new engine from its EngineSpec alone: locate -> '<exe> --version' -> "
+          "launcher with the exe's SHA-256 and version, env = common allowlist + its env_allow only, argv from "
+          "spec.argv (default: first supported mode, no session)",
+          ok and calls[-1:] == [[str(fake_exe), "--version"]] and checked.version == "9.9.9"
+          and checked.expected_sha256 == hashlib.sha256(fake_exe.read_bytes()).hexdigest()
+          and checked.argv == [str(fake_exe), "ask", "--model", "fake-model-1", "--effort", "low"]
+          and checked.env.get("FAKE_ENGINE_HOME") == "fake-home" and "CODEX_HOME" not in checked.env
+          and "CLAUDE_CONFIG_DIR" not in checked.env and not any(k.startswith("MCP_") for k in checked.env)
+          and checked.build_argv("research", sid, False, "fake-model-2", "high")
+          == [str(fake_exe), "ask", "--model", "fake-model-2", "--effort", "high", "--session-id", sid],
+          checked if not ok else (calls[-1:], checked.argv, sorted(checked.env)))
+    check("parse_worker_output uses the registered engine's parse_output",
+          (jobs.parse_worker_output("fake", b'{"progress": "x"}\n{"final": "done", "model": "m"}\n') or {})
+          .get("result") == "done")
+
+    # --- 直接編集モードで動かす (Claude + fake) ------------------------------------------------------------
+    fake_claude = tmp / "spec_fake_claude.py"
+    fake_claude.write_text(FAKE_SESSION_CLAUDE, encoding="utf-8")
+    claude = session_launcher(fake_claude, jobs.claude_argv)
+    fake_launcher = session_launcher(fake_script, fake_engine_argv)
+    ws = tmp / "spec-ws"
+    ws.mkdir()
+    (ws / "notes.txt").write_text("start\n", encoding="utf-8")
+    root = workspace.check_root(str(ws))
+
+    def new_manager(name: str, **kw: Any) -> jobs.JobManager:
+        jm = jobs.JobManager(claude, root=tmp / name, poll_interval=0.05, workspace_root=root,
+                             launchers={"fake": fake_launcher}, models_path=tmp / "models-absent.json", **kw)
+        jm.prepare()
+        managers.append(jm)  # 最後に shutdown してロックを解放する
+        jm.start()
+        return jm
+
+    def send(jm: jobs.JobManager, **args: Any) -> Tuple[str, bool, Dict[str, Any]]:
+        payload, is_error = tool(jm, "job_submit", args)
+        return str(payload.get("job_id") or ""), is_error, payload
+
+    f = new_manager("spec-fake", auto_start_engines={"claude", "fake"})
+    bad_mode = [invalid_params(lambda: f.call_tool("job_submit", {"instruction": "x", "engine": "fake"})),
+                invalid_params(lambda: f.call_tool("job_submit", {"instruction": "x", "engine": "fake",
+                                                                  "mode": "edit"}))]
+    listed = tool(f, "model_list", {})[0].get("engines", {}).get("fake")
+    check("fake engine: job_submit takes engine 'fake' only for the modes in its tasks (default / explicit edit -> "
+          "INVALID_PARAMS); model_list shows it from the model table (defaults only for its modes)",
+          all(bad_mode) and "engine" in (f.tool_arguments("job_submit") or (set(), set()))[1]
+          and listed == {"defaults": {"research": {"model": "fake-model-1", "effort": "low"}},
+                         "models": [{"id": "fake-model-1", "aliases": ["fm1"]},
+                                    {"id": "fake-model-2", "aliases": []}]}, (bad_mode, listed))
+
+    question = "WAIT:eng-fake-1 what does notes.txt say?"
+    j1, err1, p1 = send(f, instruction=question, engine="fake", mode="research", model="fm1")
+    wait_for(f, j1, {"running"})
+    progress: Dict[str, Any] = {}
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        progress = tool(f, "job_get", {"job_id": j1})[0].get("progress") or {}
+        if progress.get("events"):
+            break
+        time.sleep(0.05)
+    (tmp / "eng-fake-1.go").write_text("go", encoding="ascii")
+    info1 = wait_for(f, j1, jobs.TERMINAL)
+    call1 = worker_call(info1)
+    argv1 = [str(a) for a in (call1.get("argv") or [])]
+    rec1 = jobs.read_json(f.root / j1 / "job.json") or {} if j1 else {}
+    check("fake engine job: starts automatically (auto_start_engines), the alias is resolved with the model table "
+          "(fm1 -> fake-model-1, effort from its defaults), job_get shows progress from parse_progress with the "
+          "workspace path redacted",
+          not err1 and p1.get("engine") == "fake" and p1.get("model") == "fake-model-1" and p1.get("effort") == "low"
+          and progress.get("events") == 1 and progress.get("last_message") == "reading <workspace>", (p1, progress))
+    check("fake engine job: stdin = its preamble + the instruction; argv from spec.argv with a pre-assigned session "
+          "(SESSION_PREASSIGN) recorded in job.json; report from parse_output (models match, no warnings); the "
+          "research note names the engine label",
+          info1.get("state") == "succeeded" and info1.get("engine") == "fake" and info1.get("mode") == "research"
+          and call1.get("stdin") == FAKE_ENGINE_PREAMBLE + question
+          and argv1[:5] == ["ask", "--model", "fake-model-1", "--effort", "low"]
+          and opt(argv1, "--session-id") is not None and opt(argv1, "--session-id") == rec1.get("session_id")
+          and "warnings" not in info1 and info1.get("resumable") is True
+          and (info1.get("report") or {}).get("models_used") == ["fake-model-1"]
+          and "Fake Engine CLI" in str(info1.get("note")) and "read-only" in str(info1.get("note")),
+          (info1.get("state"), info1.get("reason"), argv1, info1.get("note")))
+
+    j2, err2, p2 = send(f, instruction="follow-up question", continue_from=j1)
+    info2 = wait_for(f, j2, jobs.TERMINAL)
+    argv2 = [str(a) for a in (worker_call(info2).get("argv") or [])]
+    check("continue_from a fake job (engine / mode inherited) -> resume of the same session through spec.argv",
+          not err2 and p2.get("engine") == "fake" and p2.get("mode") == "research"
+          and p2.get("continuation") == "resume" and info2.get("state") == "succeeded"
+          and opt(argv2, "--resume") == rec1.get("session_id") is not None and "--session-id" not in argv2,
+          (p2, argv2))
+
+    j3, _, _ = send(f, instruction="WRONGMODEL please", engine="fake", mode="research")
+    info3 = wait_for(f, j3, jobs.TERMINAL)
+    j4, _, _ = send(f, instruction="QUOTA please", engine="fake", mode="research")
+    info4 = wait_for(f, j4, jobs.TERMINAL)
+    check("fake engine with reports_models: another reported model -> succeeded with warnings ['model_mismatch']; "
+          "its usage_limit_marker in an error report -> failed (fake_usage_limit)",
+          info3.get("state") == "succeeded" and info3.get("warnings") == ["model_mismatch"]
+          and info4.get("state") == "failed" and info4.get("reason") == "fake_usage_limit",
+          (info3.get("state"), info3.get("warnings"), info4.get("state"), info4.get("reason")))
+
+    j5, err5, p5 = send(f, instruction="summarize the fake answer", continue_from=j1, engine="claude")
+    info5 = wait_for(f, j5, jobs.TERMINAL)
+    stdin5 = str(worker_call(info5).get("stdin") or "")
+    _, err6, p6 = send(f, instruction="x", engine="claude", model="fm1")
+    check("continue_from a fake job with engine 'claude' -> handoff whose record names engine fake (Claude research "
+          "preamble); a fake model alias with engine claude -> model_wrong_engine naming engine fake",
+          not err5 and p5.get("continuation") == "handoff" and info5.get("state") == "succeeded"
+          and "(engine: fake, mode: research" in stdin5
+          and stdin5.endswith(jobs.CLAUDE_RESEARCH_PREAMBLE + "summarize the fake answer")
+          and err6 and p6.get("error") == "model_wrong_engine" and p6.get("model_engine") == "fake",
+          (p5, stdin5[:200], p6))
+
+    # approval_default=True のエンジンは、auto_start_engines を渡さなければ直接編集モードでも承認制
+    a = new_manager("spec-fake-approval")
+    ja, erra, pa = send(a, instruction="approve me first", engine="fake", mode="research")
+    time.sleep(0.3)
+    waiting = get(a, ja)
+    decide(a, ja)
+    infoa = wait_for(a, ja, jobs.TERMINAL)
+    check("fake engine with approval_default=True and no auto_start_engines -> waits for local approval in direct "
+          "mode (message names engine 'fake'), then runs once approved",
+          not erra and a.auto_start_engines == frozenset({"claude"}) and waiting.get("state") == "pending"
+          and bool(waiting.get("expires_at")) and "approv" in str(pa.get("message"))
+          and "engine 'fake'" in str(pa.get("message")) and infoa.get("state") == "succeeded",
+          (pa, waiting.get("state"), infoa.get("state"), infoa.get("reason")))
+    # 登録を外す前に止める (以後このエンジンのジョブは動かない)
+    f.shutdown(timeout=30)
+    a.shutdown(timeout=30)
 
 
 def main() -> int:

@@ -5,9 +5,10 @@
 .DESCRIPTION
   -Install    Registers the task "gemini-local-agent-orchestrator" for the current user. At logon (30 s delay) it runs:
                 powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File <here>\start-public.ps1
-                  -WorkspaceRoot <WorkspaceRoot> [-EnableGpt [-GptAutoStart]] -LogFile <here>\logs\public-server.log
-              By default only Claude Code is enabled; -EnableGpt / -GptAutoStart are passed to the task only
-              when you give them to -Install.
+                  -WorkspaceRoot <WorkspaceRoot> [-EnableGpt [-GptAutoStart]] [-Notify]
+                  -LogFile <here>\logs\public-server.log
+              By default only Claude Code is enabled and notifications are off; -EnableGpt / -GptAutoStart /
+              -Notify are passed to the task only when you give them to -Install.
               Runs only while you are logged on (Interactive, not elevated), so the DPAPI-protected config can be
               decrypted (same Windows user) and no password is stored in Task Scheduler.
               No time limit; a second copy is not started while one runs; restarted up to 3 times (every
@@ -26,9 +27,13 @@
               (-Install only, optional; requires -EnableGpt) GPT jobs start without local approval.
               WARNING: Codex's sandbox can READ files outside the workspace, so anyone holding a token could
               then have GPT read other files your Windows user can read (credentials too).
+  -Notify     (-Install only, optional) Windows toast notifications (start-public.ps1 -Notify,
+              MCP_NOTIFY_ENABLED=1): a job waits for local approval, or a job that took 30 s or more succeeded,
+              failed or expired. Only state, engine / mode, label, job_id prefix, reason and duration are shown.
 
 .EXAMPLE
   .\autostart.ps1 -Install -WorkspaceRoot C:\workspace
+  .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -Notify
   .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -EnableGpt
   .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -EnableGpt -GptAutoStart
   .\autostart.ps1 -Status
@@ -41,7 +46,8 @@ param(
     [switch] $Status,
     [string] $WorkspaceRoot = '',
     [switch] $EnableGpt,
-    [switch] $GptAutoStart
+    [switch] $GptAutoStart,
+    [switch] $Notify
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,12 +90,12 @@ function Get-Listeners {
 
 $selected = @($Install, $Uninstall, $Status) | Where-Object { $_ }
 if (@($selected).Count -ne 1) {
-    Write-Host 'Usage: .\autostart.ps1 -Install -WorkspaceRoot C:\workspace [-EnableGpt [-GptAutoStart]] | -Uninstall | -Status'
+    Write-Host 'Usage: .\autostart.ps1 -Install -WorkspaceRoot C:\workspace [-EnableGpt [-GptAutoStart]] [-Notify] | -Uninstall | -Status'
     Write-Host '  (specify exactly one of -Install / -Uninstall / -Status; see Get-Help .\autostart.ps1 -Detailed)'
     exit 2
 }
-if (($EnableGpt -or $GptAutoStart) -and -not $Install) {
-    Write-Host '-EnableGpt / -GptAutoStart can only be used with -Install.'
+if (($EnableGpt -or $GptAutoStart -or $Notify) -and -not $Install) {
+    Write-Host '-EnableGpt / -GptAutoStart / -Notify can only be used with -Install.'
     exit 2
 }
 if ($GptAutoStart -and -not $EnableGpt) {
@@ -115,11 +121,12 @@ if ($Install) {
     }
 
     $user = "$env:USERDOMAIN\$env:USERNAME"
-    $gptArgs = ''
-    if ($EnableGpt) { $gptArgs += '-EnableGpt ' }
-    if ($GptAutoStart) { $gptArgs += '-GptAutoStart ' }
+    $switchArgs = ''
+    if ($EnableGpt) { $switchArgs += '-EnableGpt ' }
+    if ($GptAutoStart) { $switchArgs += '-GptAutoStart ' }
+    if ($Notify) { $switchArgs += '-Notify ' }
     $arguments = ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -WorkspaceRoot "{1}" ' +
-                  '{2}-LogFile "{3}"') -f $StartScript, $ws, $gptArgs, $LogFile
+                  '{2}-LogFile "{3}"') -f $StartScript, $ws, $switchArgs, $LogFile
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments -WorkingDirectory $Root
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $trigger.Delay = 'PT30S'
@@ -145,6 +152,11 @@ if ($Install) {
         Write-Host '  GPT       : enabled, jobs wait for local approval (job_admin.py approve <job_id>)'
     } else {
         Write-Host '  GPT       : disabled (Claude Code only; add -EnableGpt to enable it)'
+    }
+    if ($Notify) {
+        Write-Host '  notify    : on (Windows toast: approval needed; jobs of 30 s or more succeeded / failed / expired)'
+    } else {
+        Write-Host '  notify    : off (add -Notify to enable Windows toast notifications)'
     }
     $listeners = @(Get-Listeners)
     if ($listeners.Count -gt 0) {

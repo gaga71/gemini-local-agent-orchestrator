@@ -38,6 +38,11 @@
                 approval with job_admin.py even in direct-edit mode, unless -GptAutoStart is also given.
   -GptAutoStart With -EnableGpt and -WorkspaceRoot: GPT jobs also start without approval (MCP_GPT_AUTO_START=1).
                 Anyone holding a token could then have GPT read files outside the workspace (credentials too).
+  -Notify       Windows toast notifications for jobs (MCP_NOTIFY_ENABLED=1; off by default; needs jobs, e.g.
+                -WorkspaceRoot): when a job starts waiting for local approval, and when a job that took 30 s or
+                more succeeds, fails or expires (not when it is cancelled or the server stops). A toast shows only
+                the state, engine / mode, label, the first 8 characters of the job_id, the reason and the duration -
+                never instructions, reports or paths. Shown by notify.ps1 with Windows PowerShell 5.1.
   -LogFile <file>
                 Append the server's stderr (access log, job log, startup messages) to <file> in UTF-8
                 (MCP_LOG_FILE) instead of the console. Rotated to <file>.1 at startup when larger than 5 MB.
@@ -50,6 +55,7 @@ param(
     [string] $WorkspaceRoot = '',
     [switch] $EnableGpt,
     [switch] $GptAutoStart,
+    [switch] $Notify,
     [string] $LogFile = ''
 )
 
@@ -63,7 +69,7 @@ $PublicPort = '8766'
 $McpEnvNames = @(
     'MCP_PUBLIC_BASE_URL', 'MCP_PUBLIC_PORT', 'MCP_OAUTH_CLIENT_ID', 'MCP_OAUTH_CLIENT_SECRET_SHA256',
     'MCP_OAUTH_REDIRECT_URIS', 'MCP_OPERATOR_PASSWORD_SCRYPT', 'MCP_JOBS_ENABLED', 'MCP_WORKSPACE_ROOT',
-    'MCP_GPT_ENABLED', 'MCP_GPT_AUTO_START', 'MCP_LOG_FILE'
+    'MCP_GPT_ENABLED', 'MCP_GPT_AUTO_START', 'MCP_NOTIFY_ENABLED', 'MCP_LOG_FILE'
 )
 
 function Read-ProtectedConfig([string] $Path) {
@@ -91,6 +97,7 @@ $config = Read-ProtectedConfig $StorePath
 $jobsFlag = if ($EnableJobs -or $WorkspaceRoot -or $EnableGpt) { '1' } else { '0' }
 $gptFlag = if ($EnableGpt) { '1' } else { '0' }
 $gptAutoFlag = if ($GptAutoStart) { '1' } else { '0' }
+$notifyFlag = if ($Notify) { '1' } else { '0' }
 $logPath = ''
 if ($LogFile) {
     $logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogFile)
@@ -107,6 +114,7 @@ $values = [ordered]@{
     MCP_WORKSPACE_ROOT             = $WorkspaceRoot
     MCP_GPT_ENABLED                = $gptFlag
     MCP_GPT_AUTO_START             = $gptAutoFlag
+    MCP_NOTIFY_ENABLED             = $notifyFlag
     MCP_LOG_FILE                   = $logPath
 }
 $config = $null

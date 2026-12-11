@@ -82,6 +82,18 @@ pending / running の間は busy、revert の間は編集・action の提出も 
 (CLAUDE_EXPECTED_VERSION / CODEX_EXPECTED_VERSION) と違っても標準エラーに警告を出して起動する
 (--version 自体が失敗したときだけ起動しない)。起動時に記録した実体の SHA-256 と違えば実行しない点は変わらない。
 
+エンジン定義 (EngineSpec): ワーカーエンジンごとの違い (CLI の探し方・argv・出力の解釈・進捗・前置き文・使える mode・
+セッションの扱い・既定の承認要否・モデル報告の有無・使用上限の目印・子プロセスへ渡す固有の環境変数) は ENGINE_SPECS に
+集め、JobManager は ENGINE_SPECS[engine] の属性だけを見る。ENGINES と job_submit の engine の候補も ENGINE_SPECS から作る。
+新しいエンジンは EngineSpec を 1 件と、モデル表 (BUILTIN_MODELS / DEFAULT_MODEL_EFFORT) の既定値を足せば扱える。
+
+通知 (JobManager(notifier=...)、MCP_NOTIFY_ENABLED=1 のとき): 承認待ちになったジョブ (時間に関係なく) と、所要時間が
+notify_min_sec (既定 NOTIFY_MIN_SEC 秒) 以上で succeeded / failed / expired になったジョブを、専用のデーモンスレッドから
+notifier(title, body) で知らせる (本番は make_toast_notifier() が notify.ps1 で Windows のトーストを出す)。クライアントの
+取消 (cancelled)・却下・gateway_shutdown は通知しない。送信待ちは NOTIFY_QUEUE_MAX 件までで、溢れた分は捨てる。notifier の
+例外はログに 1 行出して握りつぶす。通知に入れるのは状態・engine / mode・label・job_id の先頭 8 桁・reason・所要時間だけで、
+指示文・レポート・パスは入れない。
+
 標準ライブラリのみ。
 """
 
@@ -94,6 +106,7 @@ import functools
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import stat
@@ -103,9 +116,11 @@ import threading
 import time
 import uuid
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import AbstractSet, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 import actions
 import server as core
@@ -261,7 +276,7 @@ HANDOFF_PREAMBLE = (
 # MCP から変えられるのは model / effort (形式・候補を検査した値) だけ。
 # ---------------------------------------------------------------------------
 ENGINE_CLAUDE, ENGINE_GPT = "claude", "gpt"
-ENGINES: Tuple[str, ...] = (ENGINE_CLAUDE, ENGINE_GPT)
+# エンジンの一覧 ENGINES は ENGINE_SPECS (下の「ワーカーエンジンの定義」) から作る
 ENGINE_ACTION = "action"   # action ジョブの engine 表示 (job_submit の engine には使えない)
 CODEX_EXPECTED_VERSION = "0.171.0"   # 動作確認済みの版 (違っても警告のみで起動する)
 ENV_CODEX_PATH = "MCP_CODEX_PATH"    # Codex CLI の実行ファイル (絶対パス) を明示する環境変数
@@ -496,13 +511,15 @@ def model_reported(model: str, models_used: Sequence[Any]) -> bool:
 
 
 # 子プロセスへ渡す環境変数は許可リストのみ (claude.ai / ChatGPT ログインの維持に必要な範囲)。
+# CHILD_ENV_ALLOWLIST はエンジンに依らない共通部分。エンジン固有の変数は各 EngineSpec の env_allow に書く。
 CHILD_ENV_ALLOWLIST = (
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP",
     "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
     "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES",
     "USERNAME", "USERDOMAIN", "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
-    "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "CODEX_HOME",
 )
+CLAUDE_ENV_ALLOW: Tuple[str, ...] = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH")  # Claude Code の env_allow
+CODEX_ENV_ALLOW: Tuple[str, ...] = ("CODEX_HOME",)                                    # Codex CLI の env_allow
 # DISABLE_AUTOUPDATER: 実行中に CLI 自身が更新されないようにする。
 # GIT_OPTIONAL_LOCKS=0 / PYTHONDONTWRITEBYTECODE=1: ワーカー (や Codex が実行するコマンド) の git status による
 # .git/index の書き直しや __pycache__ の作成を抑える (除外名の改ざん検知 excluded_paths_modified の誤検知を減らす)。
@@ -566,10 +583,18 @@ def valid_label(value: Any) -> Optional[str]:
     return value if LABEL_RE.fullmatch(value) else None
 
 
-def build_child_env(source: Mapping[str, str]) -> Dict[str, str]:
-    """許可リストの変数だけを持つ子プロセス用 env。MCP_* や秘密らしい名前は二重に除外する。"""
+def _all_engine_env() -> Tuple[str, ...]:
+    """全エンジンの env_allow (重複なし、ENGINE_SPECS の順)。"""
+    return tuple(dict.fromkeys(name for spec in ENGINE_SPECS.values() for name in spec.env_allow))
+
+
+def build_child_env(source: Mapping[str, str], extra: Optional[Sequence[str]] = None) -> Dict[str, str]:
+    """許可リスト (CHILD_ENV_ALLOWLIST + extra) の変数だけを持つ子プロセス用 env。extra を省略すると全エンジンの
+    env_allow を足す (従来と同じ範囲)。ワーカーの起動前チェック (check_engine_environment) はそのエンジンの env_allow
+    だけを渡す。MCP_* や秘密らしい名前は二重に除外する。"""
+    names = CHILD_ENV_ALLOWLIST + tuple(str(n).upper() for n in (_all_engine_env() if extra is None else extra))
     upper = {str(k).upper(): str(v) for k, v in source.items()}
-    env = {name: upper[name] for name in CHILD_ENV_ALLOWLIST if upper.get(name)}
+    env = {name: upper[name] for name in dict.fromkeys(names) if upper.get(name)}
     env.update(CHILD_ENV_FIXED)
     for name in list(env):
         if name.startswith("MCP_") or any(part in name for part in _SECRET_NAME_PARTS):
@@ -975,7 +1000,9 @@ def codex_progress(stdout: bytes) -> Dict[str, Any]:
 
 
 def parse_worker_output(engine: str, stdout: bytes) -> Optional[Dict[str, Any]]:
-    return parse_codex_output(stdout) if engine == ENGINE_GPT else parse_cli_output(stdout)
+    """engine の EngineSpec.parse_output で解釈する (未知のエンジン名は Claude の形式として読む。従来どおり)。"""
+    spec = ENGINE_SPECS.get(engine) or ENGINE_SPECS[ENGINE_CLAUDE]
+    return spec.parse_output(stdout)
 
 
 # ---------------------------------------------------------------------------
@@ -1185,7 +1212,7 @@ class JobProcess:
 
 class SubprocessLauncher:
     """固定 argv / env でワーカーを起動する。shell は使わず、cwd は呼び出し側 (work) が決める。
-    本番は check_environment() / check_gpt_environment() が argv_builder 付きで作る:
+    本番は check_engine_environment() (check_environment() / check_gpt_environment()) が argv_builder 付きで作る:
     起動ごとに argv_builder(task, session_id, resume, model, effort) が、ジョブの種類・セッションの新規 / 継続・
     モデル・effort に応じた argv を返す (外から入る値は UUID 形式を確認済みの session_id と、形式を確認済みの
     model / 候補から選んだ effort だけで、どれも固定のオプションの値の位置にだけ入る)。
@@ -1399,14 +1426,140 @@ def codex_executable() -> Path:
     return _locate_executable(ENV_CODEX_PATH, "Codex CLI", default, "codex")
 
 
+# ---------------------------------------------------------------------------
+# ワーカーエンジンの定義 (EngineSpec)。エンジンごとの違いはすべて ENGINE_SPECS に集め、JobManager は
+# ENGINE_SPECS[engine] の属性だけを見る (engine == "gpt" のような分岐を書かない)。新しいエンジン (例: agy) は、CLI の
+# 探し方・argv・出力の解釈・前置き文などを用意して ENGINE_SPECS に 1 件加え、モデル表の既定値 (BUILTIN_MODELS /
+# DEFAULT_MODEL_EFFORT) も書く。ENGINES・job_submit の engine の候補・model_list の対象は ENGINE_SPECS から作る。
+# ---------------------------------------------------------------------------
+SESSION_PREASSIGN = "preassign"  # 新規セッションの ID をブリッジが決めて渡す (Claude: --session-id <uuid>)
+SESSION_REPORTED = "reported"    # 新規セッションの ID は CLI の出力から得る (Codex: thread.started の thread_id)
+SESSION_NONE = "none"            # セッションを再開できない (continue_from は常に handoff)
+SESSION_KINDS: Tuple[str, ...] = (SESSION_PREASSIGN, SESSION_REPORTED, SESSION_NONE)
+# 前置き文の鍵に使う対象の種類 (job.json の "mode" と同じ値)
+TARGET_DIRECT, TARGET_DUMMY = "direct", "dummy"
+USAGE_LIMIT_SUFFIX = "_usage_limit"   # 使用上限の理由コードは <engine>_usage_limit (例: gpt_usage_limit)
+_ENGINE_NAME_RE = re.compile(r"[a-z]{1,20}")
+
+
+@dataclass(frozen=True)
+class EngineSpec:
+    """ワーカーエンジン 1 種の定義 (不変)。
+    name               engine の名前 (job_submit の engine・job.json の engine)。英小文字 1〜20 文字
+    label              表示名 (ログ・起動時チェックのメッセージ・job_get の説明)
+    path_env           実行ファイルの絶対パスを明示する環境変数 (MCP_CLAUDE_PATH など。locate が見る)
+    expected_version   動作確認済みの版 (--version が違っても警告のみで起動する)
+    locate             () -> Path。実行ファイルを探す (path_env → 既定の場所 → PATH)
+    argv               (exe, task, session_id, resume, model=None, effort=None) -> argv。外から入る値は検査してから
+                       固定のオプションの値の位置にだけ入れる。扱えない mode は JobFailure("mode_unavailable")
+    parse_output       (stdout) -> レポート ({subtype, is_error, num_turns, duration_ms, models_used, result,
+                       session_id}) または None (解釈できない)
+    parse_progress     (実行中の stdout) -> {events, commands_run, last_message}。None なら job_get に progress を出さない
+    preambles          {(対象 "direct" / "dummy", mode): stdin で指示文の前に付ける固定文}。無い組み合わせは
+                       実行時に mode_unavailable
+    tasks              受け付ける mode (job_submit で検査する)
+    session            新規セッションの扱い (SESSION_PREASSIGN / SESSION_REPORTED / SESSION_NONE)
+    approval_default   True なら直接編集モードでも既定で運用者のローカル承認が必要 (JobManager の
+                       auto_start_engines / gpt_auto_start で外せる)
+    reports_models     True なら parse_output の models_used と指定モデルを照らし、違えば warnings: model_mismatch
+    usage_limit_marker エラーで終わったレポート本文にこの文字列 (大文字小文字を区別しない) があれば
+                       <name>_usage_limit で失敗にする (None なら判定しない)
+    env_allow          子プロセスへ渡す、このエンジン固有の環境変数 (CHILD_ENV_ALLOWLIST に足す)"""
+
+    name: str
+    label: str
+    path_env: str
+    expected_version: str
+    locate: Callable[[], Path]
+    argv: Callable[..., List[str]]
+    parse_output: Callable[[bytes], Optional[Dict[str, Any]]]
+    parse_progress: Optional[Callable[[bytes], Dict[str, Any]]]
+    preambles: Mapping[Tuple[str, str], str]
+    tasks: FrozenSet[str]
+    session: str
+    approval_default: bool
+    reports_models: bool
+    usage_limit_marker: Optional[str]
+    env_allow: Tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _ENGINE_NAME_RE.fullmatch(self.name) or self.name == ENGINE_ACTION:
+            raise ValueError("EngineSpec.name must be 1-20 lowercase letters (not 'action')")
+        if self.session not in SESSION_KINDS:
+            raise ValueError(f"EngineSpec.session must be one of: {', '.join(SESSION_KINDS)}")
+        if not self.tasks or not set(self.tasks) <= set(TASKS):
+            raise ValueError(f"EngineSpec.tasks must be a non-empty subset of: {', '.join(TASKS)}")
+
+    def preamble(self, direct: bool, task: str) -> Optional[str]:
+        """直接編集モード (direct) / ダミーモードの task の前置き文。無ければ None (実行しない)。"""
+        return self.preambles.get((TARGET_DIRECT if direct else TARGET_DUMMY, task))
+
+    @property
+    def usage_limit_reason(self) -> str:
+        return self.name + USAGE_LIMIT_SUFFIX
+
+
+ENGINE_SPECS: Dict[str, EngineSpec] = {
+    ENGINE_CLAUDE: EngineSpec(
+        name=ENGINE_CLAUDE, label="Claude Code", path_env=ENV_CLAUDE_PATH,
+        expected_version=CLAUDE_EXPECTED_VERSION, locate=claude_executable, argv=claude_argv,
+        parse_output=parse_cli_output, parse_progress=None,
+        preambles=MappingProxyType({(TARGET_DUMMY, TASK_EDIT): WORKER_PREAMBLE,
+                                    (TARGET_DIRECT, TASK_EDIT): DIRECT_PREAMBLE,
+                                    (TARGET_DIRECT, TASK_RESEARCH): CLAUDE_RESEARCH_PREAMBLE}),
+        tasks=frozenset(CLAUDE_TASK_TOOLS),
+        session=SESSION_PREASSIGN,   # 直接編集モードの新規は --session-id <uuid> を事前に決めて渡す
+        approval_default=False,      # 直接編集モードでは承認なしで自動開始する
+        reports_models=True,         # --output-format json の modelUsage
+        usage_limit_marker=None,
+        env_allow=CLAUDE_ENV_ALLOW,
+    ),
+    ENGINE_GPT: EngineSpec(
+        name=ENGINE_GPT, label="Codex CLI", path_env=ENV_CODEX_PATH,
+        expected_version=CODEX_EXPECTED_VERSION, locate=codex_executable, argv=codex_argv,
+        parse_output=parse_codex_output, parse_progress=codex_progress,
+        preambles=MappingProxyType({(TARGET_DUMMY, TASK_EDIT): WORKER_PREAMBLE,
+                                    (TARGET_DIRECT, TASK_EDIT): DIRECT_PREAMBLE,
+                                    (TARGET_DIRECT, TASK_RESEARCH): RESEARCH_PREAMBLE}),
+        tasks=frozenset(CODEX_TASK_ARGS),
+        session=SESSION_REPORTED,    # 新規の thread_id は出力の thread.started から記録する
+        # Codex のサンドボックスは作業フォルダ外の読み取りを防がない (実測: 他のドライブや ~/.codex・~/.claude も読める)。
+        # そのため直接編集モードでも既定で運用者のローカル承認 (job_admin.py) を必須にする。
+        # MCP_GPT_AUTO_START=1 (JobManager(gpt_auto_start=True)) のときだけ承認なしで自動開始する
+        approval_default=True,
+        reports_models=False,        # codex exec --json はモデル名を出さない (--model で固定している)
+        usage_limit_marker="usage limit",  # ChatGPT プランの使用上限 (時間をおけば再実行できる) -> gpt_usage_limit
+        env_allow=CODEX_ENV_ALLOW,
+    ),
+}
+ENGINES: Tuple[str, ...] = tuple(ENGINE_SPECS)
+
+
+def check_engine_environment(engine: str) -> SubprocessLauncher:
+    """ワーカーエンジン 1 種の起動前チェック (状態は変更しない)。実行ファイルを探し (spec.locate)、種類と --version を
+    確かめて (_verify_cli)、本番用ランチャー (argv_builder = spec.argv) を返す。子プロセスの env は共通の許可リスト +
+    そのエンジンの env_allow だけ。Windows / Job Object / .jobs の検査は check_environment() が先に行う。"""
+    spec = ENGINE_SPECS.get(engine)
+    if spec is None:
+        raise JobSetupError(f"unknown engine: {engine}")
+    exe = spec.locate()
+    env = build_child_env(os.environ, spec.env_allow)
+    digest, version = _verify_cli(exe, env, spec.label, spec.expected_version)
+    builder = functools.partial(spec.argv, str(exe))
+    # 固定 argv (表示・照合用) は既定の mode・モデル・effort の新規セッションのもの
+    task = next(t for t in TASKS if t in spec.tasks)
+    try:
+        default_argv = [str(arg) for arg in builder(task, None, False)]
+    except JobFailure as exc:
+        raise JobSetupError(f"{spec.label}: the default arguments could not be built "
+                            f"({exc.args[0] if exc.args else 'failed'})") from None
+    return SubprocessLauncher(default_argv, env, expected_sha256=digest, argv_builder=builder, version=version)
+
+
 def check_gpt_environment() -> SubprocessLauncher:
     """GPT ワーカー (Codex CLI) の起動前チェック (状態は変更しない)。通れば本番用ランチャーを返す。
     Windows / Job Object / .jobs の検査は check_environment() が先に行う。"""
-    exe = codex_executable()
-    env = build_child_env(os.environ)
-    digest, version = _verify_cli(exe, env, "Codex CLI", CODEX_EXPECTED_VERSION)
-    return SubprocessLauncher([str(exe), *CODEX_ARGS], env, expected_sha256=digest,
-                              argv_builder=functools.partial(codex_argv, str(exe)), version=version)
+    return check_engine_environment(ENGINE_GPT)
 
 
 def check_environment(seed_dir: Path = SEED_DIR, root: Path = JOBS_ROOT) -> SubprocessLauncher:
@@ -1427,11 +1580,7 @@ def check_environment(seed_dir: Path = SEED_DIR, root: Path = JOBS_ROOT) -> Subp
             ensure_plain_dir(root)
         except UnsafeTree:
             raise JobSetupError("the .jobs folder must be a plain directory (not a link / junction)") from None
-    exe = claude_executable()
-    env = build_child_env(os.environ)
-    digest, version = verify_claude_cli(exe, env)
-    return SubprocessLauncher([str(exe), *CLAUDE_ARGS], env, expected_sha256=digest,
-                              argv_builder=functools.partial(claude_argv, str(exe)), version=version)
+    return check_engine_environment(ENGINE_CLAUDE)
 
 
 # ---------------------------------------------------------------------------
@@ -1842,9 +1991,15 @@ _PROBLEM_PRIORITY = ("base_modified", "files_written_outside_work", "excluded_pa
                      "report_unavailable", "diff_unavailable")
 # 除外名の改ざんでログに出す除外エントリの数 (相対パスだけ。中身・指紋は出さない)
 EXCLUDED_LOG_PATHS = 10
-# ゲートウェイ側が子プロセスを止めた理由など。これらは resume_failed より優先して報告する。
-_STOP_REASONS = frozenset({"cancelled", "timeout", "output_limit", "gateway_shutdown", "gpt_usage_limit"})
+# ゲートウェイ側が子プロセスを止めた理由など。これらと <engine>_usage_limit (_stop_reason) は resume_failed より
+# 優先して報告する。
+_STOP_REASONS = frozenset({"cancelled", "timeout", "output_limit", "gateway_shutdown"})
 _REASON_RE = re.compile(r"[a-z_]{1,40}")
+
+
+def _stop_reason(reason: Any) -> bool:
+    """resume_failed より優先する理由 (ゲートウェイによる停止・エンジンの使用上限 <engine>_usage_limit)。"""
+    return isinstance(reason, str) and (reason in _STOP_REASONS or reason.endswith(USAGE_LIMIT_SUFFIX))
 
 
 def _task_of(rec: Mapping[str, Any]) -> str:
@@ -2117,6 +2272,100 @@ def _revert_restore(root: Path, base_dir: Path, parts: Sequence[str], expected: 
     return reason
 
 
+# ---------------------------------------------------------------------------
+# 通知 (JobManager(notifier=...)。本番は MCP_NOTIFY_ENABLED=1 / start-public.ps1 -Notify のときだけ Windows のトースト)
+# ---------------------------------------------------------------------------
+NOTIFY_MIN_SEC = 30.0       # 所要時間がこれより短いジョブの終了は通知しない (承認待ちは時間に関係なく通知する)
+NOTIFY_QUEUE_MAX = 50       # 送信待ちの通知の上限 (溢れた分は捨てる)
+NOTIFY_TIMEOUT_SEC = 15     # 通知 1 件 (notify.ps1) の時間制限 (秒)
+NOTIFY_STOP_WAIT_SEC = 5.0  # shutdown で送信待ちの通知を待つ上限 (秒)
+NOTIFY_SCRIPT = "notify.ps1"
+NOTIFY_STATES = frozenset({SUCCEEDED, FAILED, EXPIRED})  # 終了の通知の対象 (cancelled・rejected は通知しない)
+NOTIFY_SKIP_REASONS = frozenset({"gateway_shutdown"})    # ゲートウェイの停止で終わったジョブは通知しない
+_NOTIFY_HEADS = {SUCCEEDED: "Job succeeded", FAILED: "Job failed", EXPIRED: "Job expired"}
+
+
+def _number(value: Any) -> Optional[float]:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _job_elapsed(rec: Mapping[str, Any]) -> Optional[float]:
+    """通知に使う所要時間 (秒): 開始 (未開始なら提出) から終了まで。記録が無ければ None。"""
+    end = _number(rec.get("finished_at"))
+    start = _number(rec.get("started_at"))
+    if start is None:
+        start = _number(rec.get("created_at"))
+    if end is None or start is None:
+        return None
+    return max(0.0, end - start)
+
+
+def _format_duration(seconds: float) -> str:
+    total = int(seconds)
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def _notify_title(head: str, rec: Mapping[str, Any]) -> str:
+    """通知の題: 状態・engine / mode・label (あれば)。指示文・レポート・パスは入れない。"""
+    engine = rec.get("engine") or ENGINE_CLAUDE
+    if engine not in ENGINE_SPECS and engine != ENGINE_ACTION:
+        engine = "?"
+    label = valid_label(rec.get("label"))
+    return f"{head}: {engine}/{_task_of(rec)}" + (f" [{label}]" if label is not None else "")
+
+
+def notify_env(source: Mapping[str, str]) -> Dict[str, str]:
+    """notify.ps1 (powershell.exe) へ渡す env: 親の環境から MCP_* と秘密らしい名前を除いたもの
+    (PowerShell の起動に要る PSModulePath などはそのまま残す)。"""
+    env: Dict[str, str] = {}
+    for name, value in source.items():
+        upper = str(name).upper()
+        if upper.startswith("MCP_") or any(part in upper for part in _SECRET_NAME_PARTS):
+            continue
+        env[str(name)] = str(value)
+    return env
+
+
+def make_toast_notifier(root: Path = BASE_DIR) -> Callable[[str, str], None]:
+    """JobManager(notifier=...) 用の通知関数を返す。呼ぶたびに
+    %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+    -File <root>\\notify.ps1 を (shell なし・コンソール窓なし・NOTIFY_TIMEOUT_SEC 秒まで) 実行し、{"title", "body"} の
+    JSON (ASCII。日本語などは \\uXXXX) を stdin で渡して Windows のトーストを出す。env は notify_env (MCP_* と秘密らしい
+    名前を除く)。powershell.exe か notify.ps1 が無ければ JobSetupError (起動時に気付けるように)。表示に失敗したら
+    OSError を送出する (JobManager の通知スレッドが握りつぶしてログに 1 行出す)。"""
+    system_root = os.environ.get("SYSTEMROOT") or r"C:\Windows"
+    exe = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    script = Path(root) / NOTIFY_SCRIPT
+    if not os.path.isfile(exe):
+        raise JobSetupError("notifications need Windows PowerShell 5.1 (powershell.exe was not found)")
+    if not os.path.isfile(script):
+        raise JobSetupError(f"notifications: {NOTIFY_SCRIPT} was not found next to jobs.py")
+    argv = [str(exe), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+
+    def notify(title: str, body: str) -> None:
+        payload = json.dumps({"title": str(title), "body": str(body)}, ensure_ascii=True).encode("ascii")
+        try:
+            result = subprocess.run(argv, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    cwd=str(root), env=notify_env(os.environ), shell=False,
+                                    timeout=NOTIFY_TIMEOUT_SEC, creationflags=CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            raise OSError(f"{NOTIFY_SCRIPT} did not finish within {NOTIFY_TIMEOUT_SEC} s") from None
+        except OSError as exc:
+            raise OSError(f"powershell.exe could not be started ({type(exc).__name__})") from None
+        if result.returncode != 0:
+            detail = (result.stderr or b"").decode("ascii", "replace").strip().splitlines()
+            raise OSError(f"{NOTIFY_SCRIPT} exited with code {result.returncode}"
+                          + (f": {escape_for_terminal(detail[-1][:200])}" if detail else ""))
+
+    return notify
+
+
 class JobManager:
     def __init__(self, launcher: Any, root: Path = JOBS_ROOT, seed_dir: Path = SEED_DIR, *,
                  approval_ttl: float = APPROVAL_TTL_SEC, run_timeout: float = RUN_TIMEOUT_SEC,
@@ -2124,16 +2373,37 @@ class JobManager:
                  workspace_root: Optional[Path] = None, gpt_launcher: Any = None,
                  gpt_auto_start: bool = False, max_edit_jobs: int = MAX_EDIT_JOBS,
                  max_research_jobs: int = MAX_RESEARCH_JOBS, actions_path: Path = actions.ACTIONS_FILE,
-                 models_path: Path = MODELS_FILE) -> None:
+                 models_path: Path = MODELS_FILE, launchers: Optional[Mapping[str, Any]] = None,
+                 auto_start_engines: Optional[AbstractSet[str]] = None,
+                 notifier: Optional[Callable[[str, str], None]] = None,
+                 notify_min_sec: float = NOTIFY_MIN_SEC) -> None:
         self.launcher = launcher
-        # GPT (Codex) のサンドボックスは作業フォルダ外の読み取りを防がない (実測: 他のドライブや ~/.codex・~/.claude も読める)。
-        # そのため直接編集モードでも、GPT のジョブは既定で運用者のローカル承認 (job_admin.py) を必須にする。
-        # gpt_auto_start=True (MCP_GPT_AUTO_START=1) のときだけ Claude と同じく承認なしで自動開始する。
-        self.gpt_auto_start = gpt_auto_start
-        # engine -> ランチャー。GPT はローカル設定 (MCP_GPT_ENABLED=1) で渡されたときだけ使える
+        # engine -> ランチャー。launcher は Claude、gpt_launcher は GPT (ローカル設定 MCP_GPT_ENABLED=1 で渡されたとき
+        # だけ)。launchers ({engine: ランチャー}) で ENGINE_SPECS のほかのエンジンも渡せる (同じエンジンの二重指定は不可)
         self.launchers: Dict[str, Any] = {ENGINE_CLAUDE: launcher}
         if gpt_launcher is not None:
             self.launchers[ENGINE_GPT] = gpt_launcher
+        for engine, given in dict(launchers or {}).items():
+            if engine not in ENGINE_SPECS:
+                raise ValueError(f"unknown engine in launchers: {engine!r}")
+            if given is None:
+                continue
+            if self.launchers.get(engine) is not None and self.launchers[engine] is not given:
+                raise ValueError(f"engine {engine!r} is given twice (launchers and launcher / gpt_launcher)")
+            self.launchers[engine] = given
+        self.launcher = self.launchers.get(ENGINE_CLAUDE)
+        # 直接編集モードで承認なしに自動開始するエンジン。省略時は EngineSpec.approval_default でないもの (Claude)。
+        # gpt_auto_start=True (MCP_GPT_AUTO_START=1) は GPT を加える (GPT は作業フォルダ外を読めるので既定は承認制)
+        if auto_start_engines is None:
+            auto = {name for name, spec in ENGINE_SPECS.items() if not spec.approval_default}
+        else:
+            auto = set(auto_start_engines)
+            unknown = sorted(str(e) for e in auto if e not in ENGINE_SPECS)
+            if unknown:
+                raise ValueError(f"unknown engine(s) in auto_start_engines: {', '.join(unknown)}")
+        if gpt_auto_start:
+            auto.add(ENGINE_GPT)
+        self.auto_start_engines: FrozenSet[str] = frozenset(auto)
         self.root = Path(root)
         self.seed_dir = Path(seed_dir)
         # 設定時は直接編集モード (ローカル設定でのみ決まる。MCP からは変更できない)
@@ -2168,6 +2438,12 @@ class JobManager:
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock_fd: Optional[int] = None  # .jobs のプロセス間排他ロック (ゲートウェイの寿命の間保持)
+        # 通知 (notifier が None なら何もしない。送信は start() で起動する専用のデーモンスレッド 1 本が行う)
+        self.notifier = notifier
+        self.notify_min_sec = float(notify_min_sec)
+        self._notify_queue: "queue.Queue[Optional[Tuple[str, str]]]" = queue.Queue(maxsize=NOTIFY_QUEUE_MAX)
+        self._notify_thread: Optional[threading.Thread] = None
+        self._notify_dropped = 0
 
     # --- ライフサイクル (start は public_server.main からのみ呼ぶ) ----------------
 
@@ -2178,6 +2454,16 @@ class JobManager:
     @property
     def gpt_enabled(self) -> bool:
         return ENGINE_GPT in self.launchers
+
+    @property
+    def gpt_auto_start(self) -> bool:
+        """GPT のジョブが直接編集モードで承認なしに自動開始するか (gpt_auto_start=True / auto_start_engines)。"""
+        return ENGINE_GPT in self.auto_start_engines
+
+    @property
+    def multi_engine(self) -> bool:
+        """Claude 以外のエンジンも使えるか (job_submit が engine を受け付けるか)。"""
+        return any(engine != ENGINE_CLAUDE for engine in self.launchers)
 
     def prepare(self) -> int:
         """保存先を用意し、プロセス間ロックを取ってから、前回の非終端ジョブを failed
@@ -2234,35 +2520,113 @@ class JobManager:
         if self._thread is None:
             self._thread = threading.Thread(target=self._run_loop, name="job-runner", daemon=True)
             self._thread.start()
+        if self.notifier is not None and self._notify_thread is None:
+            self._notify_thread = threading.Thread(target=self._notify_loop, name="job-notifier", daemon=True)
+            self._notify_thread.start()
 
     def shutdown(self, timeout: float = 90.0) -> None:
-        """実行中のジョブは子孫ごと止めて failed (gateway_shutdown) にする。ロックは必ず解放する。"""
+        """実行中のジョブは子孫ごと止めて failed (gateway_shutdown) にする。ロックは必ず解放する。
+        送信待ちの通知は NOTIFY_STOP_WAIT_SEC 秒まで送ってから通知スレッドを止める。"""
         try:
-            self._stop.set()
-            self._wake.set()  # ランナーの待機を終わらせる (_stop を見てループを抜ける)
-            with self._lock:
-                self._done.notify_all()  # 待機中の job_wait を起こす (_stop を見て返る)
-            deadline = time.monotonic() + timeout
-            if self._thread is not None:
-                self._thread.join(max(0.0, deadline - time.monotonic()))
-            with self._lock:
-                threads = list(self._job_threads.values())
-            # 各ジョブのスレッドは _stop を見て子孫ごと止め、終端状態を保存してから終わる
-            for thread in threads:
-                thread.join(max(0.0, deadline - time.monotonic()))
-            with self._lock:
-                for rec in list(self._active.values()):
-                    if rec["state"] == PENDING:
-                        self._finalize(rec, FAILED, "gateway_shutdown")
-                self._done.notify_all()
+            self._shutdown_jobs(timeout)
         finally:
-            self._release_root_lock()
+            try:
+                self._stop_notifier(NOTIFY_STOP_WAIT_SEC)
+            finally:
+                self._release_root_lock()
+
+    def _shutdown_jobs(self, timeout: float) -> None:
+        """shutdown の本体 (通知スレッドの停止とロックの解放は shutdown が必ず行う)。"""
+        self._stop.set()
+        self._wake.set()  # ランナーの待機を終わらせる (_stop を見てループを抜ける)
+        with self._lock:
+            self._done.notify_all()  # 待機中の job_wait を起こす (_stop を見て返る)
+        deadline = time.monotonic() + timeout
+        if self._thread is not None:
+            self._thread.join(max(0.0, deadline - time.monotonic()))
+        with self._lock:
+            threads = list(self._job_threads.values())
+        # 各ジョブのスレッドは _stop を見て子孫ごと止め、終端状態を保存してから終わる
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        with self._lock:
+            for rec in list(self._active.values()):
+                if rec["state"] == PENDING:
+                    self._finalize(rec, FAILED, "gateway_shutdown")
+            self._done.notify_all()
+
+    # --- 通知 (専用のデーモンスレッド 1 本が notifier を呼ぶ。キューは NOTIFY_QUEUE_MAX 件まで) ------------
+
+    def _notify_loop(self) -> None:
+        """送信待ちの通知を古い順に notifier へ渡す。None (停止の印) を受け取ったら終わる。notifier の例外は握りつぶす。"""
+        while True:
+            item = self._notify_queue.get()
+            if item is None:
+                return
+            title, body = item
+            try:
+                notifier = self.notifier
+                if notifier is not None:
+                    notifier(title, body)
+            except Exception as exc:  # noqa: BLE001 - 通知の失敗でジョブ処理を止めない
+                _log(f"notification could not be shown: {type(exc).__name__}: {exc}"[:300])
+
+    def _stop_notifier(self, timeout: float) -> None:
+        """送信待ちの通知を送り終えてから (最大 timeout 秒) 通知スレッドを止める。止まらなくてもデーモンなので残らない。"""
+        thread = self._notify_thread
+        if thread is None:
+            return
+        with suppress(queue.Full):
+            self._notify_queue.put(None, timeout=timeout)  # 送信待ちの後ろに停止の印を置く
+        thread.join(timeout)
+
+    def _notify(self, title: str, body: str) -> None:
+        """通知を送信待ちに加える (ブロックしない。self._lock を持ったまま呼んでよい)。溢れたら捨て、例外は外へ出さない。"""
+        if self.notifier is None:
+            return
+        try:
+            self._notify_queue.put_nowait((title, body))
+        except queue.Full:
+            self._notify_dropped += 1
+            if self._notify_dropped == 1 or self._notify_dropped % NOTIFY_QUEUE_MAX == 0:
+                _log(f"notification queue is full ({NOTIFY_QUEUE_MAX}); {self._notify_dropped} notification(s) "
+                     "dropped so far")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _notify_approval(self, rec: Mapping[str, Any]) -> None:
+        """承認待ちになったジョブを知らせる (所要時間に関係なく)。本文は job_id の先頭 8 桁だけ。"""
+        try:
+            self._notify(_notify_title("Approval needed", rec), f"job {str(rec.get('job_id'))[:8]}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _notify_finished(self, rec: Mapping[str, Any]) -> None:
+        """終端になったジョブを知らせる。succeeded / failed / expired のうち、gateway_shutdown で終わったものと、
+        所要時間 (開始 (未開始なら提出) から終了まで) が notify_min_sec 未満のものは除く。cancelled・rejected は通知
+        しない。本文は job_id の先頭 8 桁・reason・所要時間だけ (指示文・レポート・パスは入れない)。"""
+        if self.notifier is None:
+            return
+        try:
+            state, reason = rec.get("state"), rec.get("reason")
+            if state not in NOTIFY_STATES or reason in NOTIFY_SKIP_REASONS:
+                return
+            elapsed = _job_elapsed(rec)
+            if elapsed is None or elapsed < self.notify_min_sec:
+                return
+            parts = [f"job {str(rec.get('job_id'))[:8]}"]
+            if isinstance(reason, str) and _REASON_RE.fullmatch(reason):
+                parts.append(f"reason: {reason}")
+            parts.append(f"took {_format_duration(elapsed)}")
+            self._notify(_notify_title(_NOTIFY_HEADS[state], rec), " | ".join(parts))
+        except Exception:  # noqa: BLE001
+            pass
 
     # --- MCP ツール ---------------------------------------------------------
 
     def tool_arguments(self, name: str) -> Optional[Tuple[frozenset, frozenset]]:
         """ツールの (必須, 任意) 引数。job_submit の任意引数は設定で決まる
-        (engine は GPT 有効時、mode / continue_from / model / effort / timeout_min / wait_sec / label は直接編集
+        (engine は Claude 以外のエンジン (GPT など) が有効なとき、mode / continue_from / model / effort / timeout_min / wait_sec / label は直接編集
         モードのときだけ)。job_get の detail・job_list の label と job_wait / job_revert / model_list は直接編集モードの
         ときだけ。job_wait の job_ids と label はどちらか一方だけが必須 (call_tool で確かめる)。"""
         direct = self.workspace_root is not None
@@ -2278,7 +2642,7 @@ class JobManager:
         required, optional = spec
         if name == "job_submit":
             extra = set()
-            if self.gpt_enabled:
+            if self.multi_engine:
                 extra.add("engine")
             if direct:
                 extra |= {"mode", "continue_from", "model", "effort", "timeout_min", "wait_sec", "label"}
@@ -2382,7 +2746,7 @@ class JobManager:
         continue_from のジョブが未終了なら予約実行 (wait_for) として受け付け、継続方法は解放時に決める。"""
         data = _validate_instruction(instruction)
         direct = self.workspace_root is not None
-        available = ", ".join(e for e in ENGINES if e in self.launchers)
+        available = ", ".join(e for e in ENGINE_SPECS if e in self.launchers)
         if engine is not None and (not isinstance(engine, str) or engine not in self.launchers):
             raise _invalid("engine must be one of: " + available)
         if mode is not None and (not isinstance(mode, str) or mode not in TASKS):
@@ -2442,6 +2806,10 @@ class JobManager:
                 task = mode
             else:
                 task = TASK_EDIT if prev is None or prev_is_action else _task_of(prev)
+            spec = ENGINE_SPECS.get(engine)
+            if spec is None or task not in spec.tasks:
+                supported = ", ".join(t for t in TASKS if spec is not None and t in spec.tasks) or "(none)"
+                raise _invalid(f"engine '{engine}' does not support mode '{task}' (supported: {supported})")
             # model / effort: 指定がなければ、同じエンジンの継続は前ジョブの値、それ以外はモデル表の既定値。
             # 指定があればモデル表で解決する (短縮名 -> ID。別エンジンの既知の名前は断る。表に無い ID はそのまま)
             default_model, default_effort = table_defaults(table, engine, task)
@@ -2494,8 +2862,9 @@ class JobManager:
                 return _tool_result({"error": "workspace_unavailable",
                                      "message": "The job workspace could not be prepared on the bridge host."},
                                     is_error=True)
-            # 自動開始は直接編集モードのみ。GPT は gpt_auto_start のときだけ (既定は承認制。調査ジョブも同じ)
-            auto = direct and (engine != ENGINE_GPT or self.gpt_auto_start)
+            # 自動開始は直接編集モードのみ。auto_start_engines に無いエンジン (既定では approval_default の GPT。
+            # gpt_auto_start で外せる) は承認制 (調査ジョブも同じ)
+            auto = direct and engine in self.auto_start_engines
             try:
                 with open(job_dir / "instruction.md", "xb") as f:
                     f.write(data)
@@ -2536,6 +2905,8 @@ class JobManager:
             self._active[job_id] = rec
             self._cancel[job_id] = threading.Event()
             self._wake.set()  # 自動開始のジョブを次の poll_interval を待たずに始める
+            if not auto and wait_for is None:
+                self._notify_approval(rec)  # 承認待ち (予約中のジョブは解放されて承認待ちになったときに知らせる)
         payload: Dict[str, Any] = {"job_id": job_id, "state": PENDING, "engine": engine, "mode": task,
                                    "model": model, "effort": effort, "label": label}
         if continue_from is not None:
@@ -2553,8 +2924,8 @@ class JobManager:
                 f"Scheduled. It starts after job {wait_for} has finished successfully (if that job fails, is "
                 "cancelled or expires, this job fails with reason parent_failed). The continuation method "
                 "(resume / handoff) is decided when it is released."
-                + ("" if auto else " After release, GPT jobs also wait (up to 30 minutes) for the operator's "
-                   "approval on the bridge host.")
+                + ("" if auto else f" After release, jobs with engine '{engine}' also wait (up to 30 minutes) for "
+                   "the operator's approval on the bridge host.")
                 + " Use job_wait or job_get to follow it."
             )
             return _tool_result(payload)
@@ -2562,10 +2933,9 @@ class JobManager:
             _log(f"job {job_id} submitted ({detail}; {'research in' if research else 'direct edit of'} the "
                  "workspace; starts automatically)")
             if research:
-                how = ("read-only sandbox; web search allowed" if engine == ENGINE_GPT
-                       else "Claude Code with the Read tool only")
                 payload["message"] = ("Submitted. It starts automatically (no approval step) and works on the "
-                                      f"workspace without changing files ({how}). Poll job_get for the report.")
+                                      f"workspace without changing files ({spec.label}, read-only). Poll job_get for "
+                                      "the report.")
             else:
                 payload["message"] = ("Submitted. It starts automatically (no approval step) and edits the workspace "
                                       "directly. Poll job_get for the report and diff.")
@@ -2579,8 +2949,9 @@ class JobManager:
         if direct:
             action = ("investigates the workspace without changing files (read-only)" if research
                       else "edits the workspace directly")
-            message = ("Submitted. GPT jobs on the workspace run only after the operator approves them on the bridge "
-                       f"host (the approval window is 30 minutes); then GPT {action}. Poll job_get for the result.")
+            message = (f"Submitted. Jobs with engine '{engine}' on the workspace run only after the operator approves "
+                       "them on the bridge host (the approval window is 30 minutes); then the worker "
+                       f"{action}. Poll job_get for the result.")
         payload.update(expires_at=iso(rec["expires_at"]), message=message)
         return _tool_result(payload)
 
@@ -2598,8 +2969,9 @@ class JobManager:
         if not isinstance(rec, dict) or rec.get("job_id") != job_id:
             return _tool_result({"error": "not_found", "message": "No such job."}, is_error=True)
         out = self._describe(rec, detail)
-        if rec.get("state") == RUNNING and (rec.get("engine") or ENGINE_CLAUDE) == ENGINE_GPT:
-            out["progress"] = self._progress(job_id, proc)
+        spec = ENGINE_SPECS.get(rec.get("engine") or ENGINE_CLAUDE)
+        if rec.get("state") == RUNNING and spec is not None and spec.parse_progress is not None:
+            out["progress"] = self._progress(job_id, proc, spec.parse_progress)
         return _tool_result(out)
 
     def cancel(self, job_id: str) -> Dict[str, Any]:
@@ -2779,13 +3151,13 @@ class JobManager:
             raise _invalid("model_list is only available when the bridge edits a workspace folder")
         table = load_models(self.models_path)
         engines: Dict[str, Any] = {}
-        for engine in ENGINES:
+        for engine, spec in ENGINE_SPECS.items():
             if engine not in self.launchers:
                 continue
             models = (table.get(engine) or {}).get("models") or {}
             engines[engine] = {
                 "defaults": {task: dict(zip(("model", "effort"), table_defaults(table, engine, task)))
-                             for task in TASKS},
+                             for task in TASKS if task in spec.tasks},
                 "models": [{"id": model_id, "aliases": list(aliases)} for model_id, aliases in models.items()],
             }
         return _tool_result({
@@ -3223,6 +3595,7 @@ class JobManager:
             except Exception as exc:  # noqa: BLE001
                 _log(f"job {job_id}: could not save the final state: {exc!r}")
             _log(f"job {job_id} finished: {state}" + (f" ({reason})" if reason else ""))
+            self._notify_finished(rec)  # 対象外 (取消・短いジョブ・gateway_shutdown など) は何もしない
         finally:
             if self._active.get(job_id) is rec:
                 del self._active[job_id]
@@ -3308,11 +3681,13 @@ class JobManager:
 
     def _resolve_continuation(self, prev: Mapping[str, Any], engine: str) -> Tuple[str, Optional[str]]:
         """continue_from の継続方法 (continuation, session_id)。同じエンジンで直接編集モードのセッションが
-        記録されていれば resume、それ以外 (別エンジン・セッションなし・action ジョブ) は handoff。"""
+        記録されていれば resume、それ以外 (別エンジン・セッションなし・セッションを再開できないエンジン・action
+        ジョブ) は handoff。"""
         prev_engine = prev.get("engine") or ENGINE_CLAUDE
         prev_sid = valid_session_id(prev.get("session_id"))
+        spec = ENGINE_SPECS.get(engine)
         if (_task_of(prev) != TASK_ACTION and prev_engine == engine and prev_sid is not None
-                and prev.get("mode") == "direct"):
+                and prev.get("mode") == "direct" and spec is not None and spec.session != SESSION_NONE):
             return CONTINUE_RESUME, prev_sid
         return CONTINUE_HANDOFF, None  # 別エンジン・セッションなし: 前ジョブの記録を引き継ぐ
 
@@ -3354,7 +3729,7 @@ class JobManager:
             if len(changes) > HANDOFF_MAX_CHANGES:
                 listed.append(f"- ... (and {len(changes) - HANDOFF_MAX_CHANGES} more)")
             labels = ("[前のジョブの指示]", "[前のジョブの報告]", "[前のジョブで変更されたファイル]")
-            engine = prev.get("engine") if prev.get("engine") in ENGINES else ENGINE_CLAUDE
+            engine = prev.get("engine") if prev.get("engine") in ENGINE_SPECS else ENGINE_CLAUDE
         state = prev.get("state") if prev.get("state") in TERMINAL else "unknown"
         reason = prev.get("reason")
         result = state + (f" ({reason})" if isinstance(reason, str) and _REASON_RE.fullmatch(reason) else "")
@@ -3371,9 +3746,11 @@ class JobManager:
 
     def _resumable(self, rec: Mapping[str, Any]) -> bool:
         """continue_from で同じエンジンを使えばセッションを再開できるか。"""
+        engine = rec.get("engine") or ENGINE_CLAUDE
+        spec = ENGINE_SPECS.get(engine)
         return (rec.get("state") in TERMINAL and rec.get("mode") == "direct" and self.workspace_root is not None
                 and valid_session_id(rec.get("session_id")) is not None
-                and (rec.get("engine") or ENGINE_CLAUDE) in self.launchers)
+                and engine in self.launchers and spec is not None and spec.session != SESSION_NONE)
 
     def _summary(self, rec: Mapping[str, Any]) -> Dict[str, Any]:
         """job_list の 1 件分。"""
@@ -3402,8 +3779,10 @@ class JobManager:
             item["reverted_at"] = iso(rec.get("reverted_at"))  # job_revert で戻した編集ジョブ
         return item
 
-    def _progress(self, job_id: str, proc: Any) -> Dict[str, Any]:
-        """実行中の GPT ジョブの進捗 (途中出力の JSONL から)。出力が増えていなければ前回の結果を使う。"""
+    def _progress(self, job_id: str, proc: Any,
+                  parse: Callable[[bytes], Dict[str, Any]] = codex_progress) -> Dict[str, Any]:
+        """実行中のジョブの進捗 (途中出力を parse = EngineSpec.parse_progress で解釈する。GPT なら JSONL)。
+        出力が増えていなければ前回の結果を使う。"""
         size_of = getattr(proc, "stdout_size", None)
         peek = getattr(proc, "peek_stdout", None)
         if not callable(size_of) or not callable(peek):
@@ -3413,7 +3792,7 @@ class JobManager:
             cached = self._progress_cache.get(job_id)
         if cached is not None and cached[0] == size:
             return dict(cached[1])
-        progress = codex_progress(peek())
+        progress = dict(parse(peek()))
         message = progress.get("last_message")
         if isinstance(message, str):  # ローカルの絶対パスを伏せてから切り詰める
             progress["last_message"] = self._redact(message, self.root / job_id)[:PROGRESS_MESSAGE_CHARS]
@@ -3498,9 +3877,9 @@ class JobManager:
                 omitted = brief and bool(summary["result_truncated"])
             out["report"] = summary
         if task == TASK_RESEARCH:  # 調査ジョブは差分を作らない (書き込みなし)
-            how = ("GPT worked in a read-only sandbox" if (rec.get("engine") or ENGINE_CLAUDE) == ENGINE_GPT
-                   else "Claude Code had the Read tool only")
-            out["note"] = f"Research job: {how}; no diff is produced."
+            spec = ENGINE_SPECS.get(rec.get("engine") or ENGINE_CLAUDE)
+            who = spec.label if spec is not None else str(rec.get("engine"))
+            out["note"] = f"Research job: {who} worked read-only; no diff is produced."
             if omitted:
                 out["hint"] = "The report was cut. Call job_get with detail='full' for the whole report."
             return out
@@ -3641,6 +4020,8 @@ class JobManager:
         how = f" ({updates['continuation']})" if updates.get("continuation") else ""
         _log(f"job {job_id}: job {parent_id} succeeded; released{how}"
              + ("" if rec.get("auto_start") else f"; waiting for approval: python job_admin.py approve {job_id}"))
+        if not rec.get("auto_start"):
+            self._notify_approval(rec)  # 解放されて承認待ちになった
         return True
 
     def _advance(self, rec: Dict[str, Any]) -> None:
@@ -3714,11 +4095,8 @@ class JobManager:
         task = _task_of(rec)
         research = task == TASK_RESEARCH
         engine = rec.get("engine") or ENGINE_CLAUDE
+        spec = ENGINE_SPECS.get(engine)
         resume = rec.get("continuation") == CONTINUE_RESUME
-        if research:
-            preamble = RESEARCH_PREAMBLE if engine == ENGINE_GPT else CLAUDE_RESEARCH_PREAMBLE
-        else:
-            preamble = DIRECT_PREAMBLE if direct else WORKER_PREAMBLE
         # 提出時に決めた model / effort (旧レコードで無ければ既定値。形式は argv を作るときに再確認する)
         default_model, default_effort = default_model_effort(engine, task)
         model = rec.get("model") or default_model
@@ -3733,9 +4111,11 @@ class JobManager:
         excluded_before: Optional[Dict[str, str]] = None
         try:
             launcher = self.launchers.get(engine)
-            if launcher is None:
+            if launcher is None or spec is None:
                 raise JobFailure("engine_unavailable")
-            if research and not direct:
+            # stdin で指示文の前に付ける固定文 (エンジン・対象・mode ごと。無い組み合わせは実行しない)
+            preamble = spec.preamble(direct, task)
+            if (research and not direct) or task not in spec.tasks or preamble is None:
                 raise JobFailure("mode_unavailable")
             if not direct:
                 manifest = rec["base_manifest"]
@@ -3768,14 +4148,14 @@ class JobManager:
             if self._stop.is_set():
                 raise JobFailure("gateway_shutdown")
             # セッション・モデル・effort: 本番のランチャー (argv_builder あり) にだけ渡す。継続は記録済みの
-            # セッションを再開し、直接編集モードの Claude の新規は ID を事前に決めて渡す
-            # (Codex の新規は出力の thread_id を記録する)
+            # セッションを再開し、直接編集モードの新規は session が SESSION_PREASSIGN のエンジン (Claude) なら ID を
+            # 事前に決めて渡す (SESSION_REPORTED のエンジン (Codex) は出力の thread_id を記録する)
             dynamic = getattr(launcher, "argv_builder", None) is not None
             if resume:
                 session_id = valid_session_id(rec.get("session_id"))
                 if session_id is None:
                     raise JobFailure("resume_failed")
-            elif dynamic and direct and engine == ENGINE_CLAUDE:
+            elif dynamic and direct and spec.session == SESSION_PREASSIGN:
                 session_id = str(uuid.uuid4())
             stdin_data = handoff + preamble.encode("utf-8") + instruction
             try:
@@ -3826,9 +4206,11 @@ class JobManager:
         if launched:
             problem = self._collect_results(job_dir, rec, out, err, fields, excluded_before=excluded_before)
             report = fields.get("report")
-            if reason is None and engine == ENGINE_GPT and report is not None and report.get("is_error") \
-                    and "usage limit" in fields.get("_result_text", "").lower():
-                reason = "gpt_usage_limit"  # ChatGPT プランの使用上限 (時間をおけば再実行できる)
+            # エンジンの使用上限 (GPT: ChatGPT プランの上限。時間をおけば再実行できる) -> <engine>_usage_limit
+            marker = spec.usage_limit_marker if spec is not None else None
+            if reason is None and marker and report is not None and report.get("is_error") \
+                    and marker.lower() in fields.get("_result_text", "").lower():
+                reason = spec.usage_limit_reason
             if reason is None:
                 if exit_code != 0:
                     reason = "cli_failed"
@@ -3836,15 +4218,16 @@ class JobManager:
                     reason = "cli_output_invalid"
                 elif report.get("is_error"):
                     reason = "cli_reported_error"
-            # 指定 (または既定) のモデルが CLI の報告 (modelUsage) に無い: ジョブは失敗にせず警告だけを付ける
-            # (一致は model_reported() の厳密な比較。日付付きの版・[1m] などの変種表記は同じモデルとみなす)
-            if engine == ENGINE_CLAUDE and report is not None and report.get("models_used") \
+            # 指定 (または既定) のモデルが CLI の報告 (reports_models のエンジン。Claude は modelUsage) に無い: ジョブは
+            # 失敗にせず警告だけを付ける (一致は model_reported() の厳密な比較。日付付きの版・[1m] などの変種表記は
+            # 同じモデルとみなす)
+            if spec is not None and spec.reports_models and report is not None and report.get("models_used") \
                     and not model_reported(model, report["models_used"]):
                 fields["warnings"] = ["model_mismatch"]
                 _log(f"job {job_id}: warning: model_mismatch (requested {model}; the CLI reported "
                      f"{', '.join(str(m) for m in report['models_used'])})")
             out_sid = valid_session_id(fields.get("_session_id"))
-            if resume and reason not in _STOP_REASONS:
+            if resume and not _stop_reason(reason):
                 # 再開できなかった (エラーで終わり、要求したセッションを報告していない) ときは resume_failed。
                 # 新しいセッションへの自動切り替えはしない。成功した実行は CLI が報告した ID をそのまま記録する
                 errored = report is None or exit_code != 0 or bool(report.get("is_error"))

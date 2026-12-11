@@ -31,6 +31,9 @@
   (編集は workspace-write サンドボックス、調査は読み取り専用サンドボックス + Web 検索)。
 * MCP_LOG_FILE を設定すると、標準エラー (アクセスログ・ジョブのログ) をそのファイルへ UTF-8 で追記する
   (起動時に 5 MB を超えていれば .1 へ退避)。
+* MCP_NOTIFY_ENABLED=1 (ジョブ有効時のみ。既定は無効) で、承認待ちになったジョブと、30 秒以上かかって
+  succeeded / failed / expired になったジョブを Windows のトースト (notify.ps1) で知らせる (jobs.make_toast_notifier)。
+  通知には状態・engine / mode・label・job_id の先頭 8 桁・reason・所要時間だけを入れる (指示文・レポート・パスは入れない)。
 """
 
 from __future__ import annotations
@@ -117,6 +120,7 @@ ENV_JOBS = "MCP_JOBS_ENABLED"
 ENV_WORKSPACE = "MCP_WORKSPACE_ROOT"
 ENV_GPT = "MCP_GPT_ENABLED"
 ENV_GPT_AUTO = "MCP_GPT_AUTO_START"
+ENV_NOTIFY = "MCP_NOTIFY_ENABLED"
 ENV_LOG_FILE = "MCP_LOG_FILE"
 
 # リフレッシュトークンの永続化 (main() から起動したときだけ。ハッシュのみ保存)
@@ -239,6 +243,7 @@ class Config:
     workspace_root: Optional[str] = None  # 設定時は直接編集モード (検査済みの実パス)
     gpt_enabled: bool = False  # ジョブで engine="gpt" (Codex CLI) を使えるようにする
     gpt_auto_start: bool = False  # 直接編集モードで GPT のジョブも承認なしで自動開始する (既定は承認制)
+    notify_enabled: bool = False  # ジョブの承認待ち・長いジョブの終了を Windows のトーストで知らせる (既定は無効)
 
 
 def _parse_base_url(raw: str) -> Tuple[Optional[str], Optional[str]]:
@@ -354,6 +359,11 @@ def load_config(environ: Mapping[str, str]) -> Tuple[Optional[Config], List[str]
         errors.append(f"{ENV_GPT_AUTO}: must be 1 (GPT jobs start without approval) or 0 / unset")
     elif gpt_auto_raw == "1" and (gpt_raw != "1" or not workspace_raw):
         errors.append(f"{ENV_GPT_AUTO}: needs {ENV_GPT}=1 and {ENV_WORKSPACE}")
+    notify_raw = (environ.get(ENV_NOTIFY) or "").strip()
+    if notify_raw not in ("", "0", "1"):
+        errors.append(f"{ENV_NOTIFY}: must be 1 (Windows toast notifications for jobs) or 0 / unset")
+    elif notify_raw == "1" and jobs_raw != "1" and not workspace_raw:
+        errors.append(f"{ENV_NOTIFY}: needs edit jobs ({ENV_JOBS}=1 or {ENV_WORKSPACE})")
 
     if errors or base_url is None or password_hash is None:
         return None, errors
@@ -368,6 +378,7 @@ def load_config(environ: Mapping[str, str]) -> Tuple[Optional[Config], List[str]
         workspace_root=workspace_root,
         gpt_enabled=gpt_raw == "1",
         gpt_auto_start=gpt_auto_raw == "1",
+        notify_enabled=notify_raw == "1",
     ), []
 
 
@@ -1469,9 +1480,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             launcher = jobs.check_environment()
             # GPT 有効時は Codex CLI の実体と --version も確認する (--version が失敗すれば起動しない)
             gpt_launcher = jobs.check_gpt_environment() if config.gpt_enabled else None
+            # 通知 (MCP_NOTIFY_ENABLED=1): powershell.exe と notify.ps1 があることだけを確かめる (ここでは表示しない)
+            notifier = jobs.make_toast_notifier() if config.notify_enabled else None
             if not args.check_config:
                 job_manager = jobs.JobManager(launcher, workspace_root=config.workspace_root,
-                                              gpt_launcher=gpt_launcher, gpt_auto_start=config.gpt_auto_start)
+                                              gpt_launcher=gpt_launcher, gpt_auto_start=config.gpt_auto_start,
+                                              notifier=notifier)
                 recovered = job_manager.prepare()  # 前回の未完了ジョブは failed (gateway_restarted)。再開しない
                 if recovered:
                     print(f"[public] {recovered} unfinished job(s) from the previous run were marked failed "
@@ -1546,6 +1560,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 jobs_line += "; GPT jobs START WITHOUT APPROVAL)"
             else:
                 jobs_line += "; GPT jobs need approval with job_admin.py)"
+    if config.jobs_enabled:
+        if config.notify_enabled:
+            job_details.append(f"  notify   : Windows toast ON (a job waits for approval; a job that took >= "
+                               f"{int(jobs.NOTIFY_MIN_SEC)} s succeeded / failed / expired; no instructions, "
+                               "reports or paths)")
+        else:
+            job_details.append("  notify   : off (start-public.ps1 -Notify to enable)")
     summary = [
         f"  issuer   : {config.base_url}",
         f"  resource : {rt.resource}",
