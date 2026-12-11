@@ -12,10 +12,10 @@
 > - **日本語:** [docs/ja/README.md](docs/ja/README.md)
 
 An unofficial, community-built OAuth 2.0 MCP bridge that lets **Gemini on the web** act as the orchestrator for
-**Claude Code, Codex CLI and pre-registered local tools on your own Windows PC**. It is not affiliated with or
+**Claude Code CLI, Codex CLI and pre-registered local tools on your own Windows PC**. It is not affiliated with or
 endorsed by Google, Anthropic or OpenAI. Its whole point is a **balance between security and convenience**: the blast
-radius is closed off by OAuth 2.0 (PKCE + operator password), a single target folder, restricted Claude Code tools
-and pre-registered commands only — while the daily friction disappears: jobs start without extra approval, run in
+radius is closed off by OAuth 2.0 (PKCE + operator password), a single target folder, restricted Claude Code CLI
+tools and pre-registered commands only — while the daily friction disappears: jobs start without extra approval, run in
 parallel, can be scheduled and continued across sessions, and a 30-day refresh token survives restarts so you do
 not sign in again every day. **Recommended model on the Gemini side: Gemini 4 Neon.**
 
@@ -25,9 +25,9 @@ flowchart LR
     F --> S["public_server.py<br/>127.0.0.1:8766<br/>OAuth AS + MCP /mcp"]
     S --> J["jobs.py<br/>queue · slots · schedule"]
     S --> W["workspace.py<br/>read-only tools"]
-    J --> C["Claude Code<br/>Read/Edit/Write or Read"]
+    J --> C["Claude Code CLI<br/>Read/Edit/Write or Read"]
     J --> X["Codex CLI (optional)<br/>sandboxed"]
-    J --> A["actions.json<br/>registered CLI / local HTTP"]
+    J --> A["actions.json<br/>registered CLI / local HTTP / stdio MCP"]
     C --> R[("Workspace folder<br/>C:\workspace")]
     X --> R
     A --> R
@@ -36,23 +36,26 @@ flowchart LR
 
 ## What it can do
 
-1. **Orchestrate local coding agents from Gemini** — submit edit or research jobs to Claude Code (or Codex CLI) and
-   get back a report plus a unified diff.
+1. **Orchestrate local coding agents from Gemini** — submit edit or research jobs to Claude Code CLI
+   (`engine="claude"`) or Codex CLI (`engine="gpt"`) and get back a report plus a unified diff. Short jobs can return
+   their result in the same call with `wait_sec` (up to 45 s).
 2. **Run in parallel with no extra approval** — 1 edit + 2 research + 1 action job at a time, started automatically
-   (Codex jobs wait for local approval by default; see the `-GptAutoStart` warning below).
+   (Codex CLI jobs wait for local approval by default; see the `-GptAutoStart` warning below).
 3. **Chain and continue work** — `continue_from` resumes the same session (same engine) or hands off to the other
    engine; continuing an unfinished job schedules it to start when the parent succeeds.
-4. **Call your own tools** — commands and `127.0.0.1` HTTP APIs registered with `action_admin.py` (e.g. `count_lines`,
-   `convert_file`, `local_api`), with no server restart needed.
+4. **Call your own tools** — commands, `127.0.0.1` HTTP APIs and one fixed tool of a local stdio MCP server, registered
+   with `action_admin.py` (`add-cli` / `add-http` / `add-mcp`; e.g. `count_lines`, `convert_file`, `local_api`), with
+   no server restart needed.
 5. **Stay connected** — 30-day non-rotating refresh tokens persisted as hashes, plus `autostart.ps1` for logon start.
 
 ## Quick start
 
-**With an AI agent (recommended).** Open the cloned folder in Claude Code / Codex / another local agent and paste:
+**With an AI agent (recommended).** Open the cloned folder in Claude Code CLI / Codex CLI / another local agent and
+paste:
 
 ```text
 Set up this repository (gemini-local-agent-orchestrator) on this PC by following FOR_AI.md exactly.
-The workspace folder is <C:\workspace>. Enable the Codex (GPT) worker: <yes/no>.
+The workspace folder is <C:\workspace>. Enable the Codex CLI (GPT) worker: <yes/no>.
 Never ask me for passwords or secrets in chat; tell me which commands to run myself in an interactive terminal.
 ```
 
@@ -61,14 +64,14 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 1. `python -m venv .venv` and `.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt`
 2. `tailscale funnel --bg 8766` and note `https://<host>.<tailnet>.ts.net`
 3. `.\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"` (interactive; note the client secret)
-4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"` (add `-EnableGpt` to also use Codex; Codex jobs then wait for
+4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"` (add `-EnableGpt` to also use Codex CLI; Codex CLI jobs then wait for
    your approval with `job_admin.py`)
 5. Add a custom connector in Gemini with `https://<host>.<tailnet>.ts.net/mcp`, then `.\setup-public.ps1 -SetRedirect "<uri>"`
 6. Restart the server (stop it and run step 4 again), then connect again in Gemini
 
 > [!WARNING]
-> **`-GptAutoStart` is a separate opt-in, not part of the quick start.** It makes Codex jobs start without your local
-> approval (it requires `-EnableGpt`). Codex's sandbox can **read files outside the workspace**, so anyone holding a
+> **`-GptAutoStart` is a separate opt-in, not part of the quick start.** It makes Codex CLI jobs start without your local
+> approval (it requires `-EnableGpt`). Codex CLI's sandbox can **read files outside the workspace**, so anyone holding a
 > token could then have GPT read other files your Windows user can read — credentials and the bridge's own
 > `.private\` folder included — and return them in the report. Read [SECURITY.md](SECURITY.md) before adding it.
 
@@ -76,7 +79,7 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 
 | Tool | Description |
 | --- | --- |
-| `job_submit` | Submit an `edit` or `research` job (`engine`, `model`, `effort`, `continue_from`, `timeout_min` optional; `model` takes an id or an alias such as `opus` / `sol`) |
+| `job_submit` | Submit an `edit` or `research` job (`engine`, `model`, `effort`, `continue_from`, `timeout_min`, `wait_sec` optional; `model` takes an id or an alias such as `opus` / `sol`; `wait_sec` 0–45 waits in the same call) |
 | `job_wait` | Wait up to 45 s for 1–5 jobs to finish; returns their summaries |
 | `job_get` | Get a job's state and result (`detail="summary"` by default, `"full"` for full report and diff) |
 | `job_list` | List recent jobs and the edit / research / action slots in use |
@@ -85,14 +88,24 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 | `workspace_read` | Read a UTF-8 text file in the workspace |
 | `workspace_search` | Plain substring search across the workspace |
 | `action_list` | List the operator-registered local actions and the inputs they take |
-| `action_run` | Run a registered action as a job (`text`, `input_path`, `after` optional) |
+| `action_run` | Run a registered action as a job (`text`, `input_path`, `after`, `wait_sec` optional) |
 | `model_list` | List the known worker models, their aliases and the default model / effort per engine and mode |
 | `read_sample` | Return a fixed sample file (connection check) |
 
 Models: aliases and defaults come from `models.json` (copy `models.example.json`; gitignored). Without it a built-in
 table is used. It is re-read on every `job_submit` / `model_list` (no restart). Unlisted model ids are passed through
 as is, so new models work at once; a name that belongs to the other engine is refused (`model_wrong_engine`). If
-Claude reports a different model than requested, the job still succeeds with `warnings: ["model_mismatch"]`.
+Claude Code CLI reports a different model than requested, the job still succeeds with `warnings: ["model_mismatch"]`.
+
+`wait_sec` (0–45 s, default 0) on `job_submit` / `action_run` waits for the job in the same call: if it finishes in
+time you get the `job_get` summary plus `waited_sec`, otherwise the `job_id` and current state (then use `job_wait`).
+Jobs waiting for approval or scheduled after another job return at once. Best for short research jobs and actions.
+
+Actions (`actions.json`) are `cli`, `http` (127.0.0.1 / localhost only) or `mcp`. An `mcp` action is **one fixed tool
+of one local stdio MCP server** (`action_admin.py add-mcp`): each run starts the server, calls `initialize` →
+`tools/call` once and closes it (stateless); requests from the server (sampling, elicitation, roots) are refused.
+Only the string values of `arguments` take placeholders. Register an installed server with a pinned version, not
+`npx -y pkg@latest`.
 
 ## Requirements
 

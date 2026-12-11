@@ -11,6 +11,9 @@ usage:
   python -X utf8 action_admin.py add-http <name> --desc "..." --url http://127.0.0.1:8000/api/generate
         [--method POST] [--field K=V]... [--json-file PATH] [--body-text STR] [--header K:V]...
         [--response file|text] [--input required|optional|none] [--ext .json] [--timeout 300] [--force]
+  python -X utf8 action_admin.py add-mcp <name> --desc "..." --tool <tool_name> [--cwd DIR] [--arg K=V]...
+        [--args-file PATH] [--input required|optional|none] [--response text|file] [--ext .txt] [--timeout 120]
+        [--env K=V]... [--force] -- <exe> <args...>
   python -X utf8 action_admin.py remove <name>
   python -X utf8 action_admin.py test <name> [--text "こんにちは" | --input-file PATH] [--workspace C:\workspace]
 
@@ -22,7 +25,12 @@ usage:
       --cwd C:\path\to\mytool -- C:\path\to\mytool\mytool.exe --in '{input}' --out '{output}'
   python -X utf8 action_admin.py add-http local_api --desc "ローカル API でテキストから結果を生成する" `
       --url http://127.0.0.1:8000/api/generate --field prompt='{text}' --field max_items=20 --ext .json
+  python -X utf8 action_admin.py add-mcp summarize --desc "ローカル MCP サーバーの summarize ツールで要約する" `
+      --tool summarize --arg 'text={text}' --timeout 120 -- C:\path\to\server.exe --stdio
   python -X utf8 action_admin.py test convert_file --input-file C:\workspace\README.md
+
+add-mcp は stdio の MCP サーバー (-- の後ろの起動コマンド) の決まった 1 ツール (--tool) を登録する。プレースホルダを
+置換するのは --arg / --args-file の値 (ツールの arguments の文字列値) だけで、起動コマンド・--cwd・--env には使えない。
 
 標準ライブラリのみ。
 """
@@ -130,6 +138,20 @@ def _print_action(name: str, d: Dict[str, Any]) -> None:
             print("Leading dash: 許可 (置換した値が - や / で始まってもそのまま渡す。オプションとして解釈されうる)")
         for key, value in d["env"].items():
             print(f"Env         : {key}={_esc(value)}")
+    elif d["type"] == "mcp":
+        server = d["server"]
+        print("MCP server  : (stdio。プレースホルダは置換しない)")
+        for i, arg in enumerate(server["argv"]):
+            print(f"  [{i}] {_esc(arg)}")
+        print(f"Server cwd  : {_esc(server['cwd']) if server['cwd'] else '(作業フォルダ)'}")
+        for key, value in server["env"].items():
+            print(f"Server env  : {key}={_esc(value)}")
+        print(f"Tool        : {_esc(d['tool'])}")
+        print("Arguments   : (文字列値のプレースホルダを置換する)")
+        for line in json.dumps(d["arguments"], ensure_ascii=False, indent=2).split("\n"):
+            print(f"  {_esc(line)}")
+        print("Response    : " + ("結果 (最初の画像・音声などのバイナリ、無ければテキスト) をファイルに保存 (file)"
+                                  if d["response"] == "file" else "結果をテキストとして返す (text)"))
     else:
         print(f"Request     : {d['method']} {_esc(d['url'])}")
         for key, value in d["headers"].items():
@@ -204,6 +226,25 @@ def _resolve_cwd(cwd: Optional[str]) -> str:
     return os.path.abspath(cwd)
 
 
+def _parse_env(items: List[str]) -> Dict[str, str]:
+    env: Dict[str, str] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise AdminError(f"--env は K=V の形で指定してください: {item}")
+        env[key] = value
+    return env
+
+
+def _load_json_file(path: str, option: str) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except OSError as exc:
+        raise AdminError(f"{option} を読めません: {exc}") from None
+    except ValueError as exc:
+        raise AdminError(f"{option} が JSON として不正です: {exc}") from None
+
+
 def _field_value(raw: str) -> Any:
     """--field の値。JSON の数値・真偽・null (と "..." の JSON 文字列) はその値、それ以外は文字列のまま。"""
     try:
@@ -230,7 +271,7 @@ def _register(name: str, defn: Dict[str, Any], force: bool) -> int:
         print("注意: " + warning)
     takes_any = (actions.uses_placeholder(defn, "text") or actions.uses_placeholder(defn, "input")
                  or (kind == "cli" and bool(defn.get("stdin"))))
-    receivers = "{input} / {text}" + (" / --stdin" if kind == "cli" else "")
+    receivers = "{input} / {text}" + {"cli": " / --stdin", "mcp": " (--arg / --args-file の値に置く)"}.get(kind, "")
     mode = defn.get("input")
     if mode != "none" and not takes_any:
         if mode is None:
@@ -241,9 +282,10 @@ def _register(name: str, defn: Dict[str, Any], force: bool) -> int:
         raise AdminError(f"--input none ですが {receivers} が使われています。--input を外すか "
                          "required / optional にしてください。")
     ext = defn.get("output_ext") or ""
-    file_response = kind == "http" and defn.get("response", "file" if ext else "text") == "file"
+    file_response = kind in ("http", "mcp") and defn.get("response", "file" if ext else "text") == "file"
     if ext and not file_response and not actions.uses_placeholder(defn, "output"):
-        where = "コマンドの引数" if kind == "cli" else "URL・ヘッダ・本文"
+        where = {"cli": "コマンドの引数", "http": "URL・ヘッダ・本文",
+                 "mcp": "ツールの引数 (--arg / --args-file の値)"}.get(kind, "定義")
         raise AdminError(f"--ext {ext} を指定しましたが{where}に {{output}} がありません。出力先として "
                          f"'{{output}}' を入れてください。\n{PS_HINT}")
     norm, problem = actions.validate_action(name, defn)
@@ -279,7 +321,7 @@ def cmd_list(_: argparse.Namespace) -> int:
     for problem in errors:
         print(f"warning: 読み込めない定義を飛ばしました: {_esc(problem)}", file=sys.stderr)
     if not acts:
-        print("登録済みのアクションはありません (登録: add-cli / add-http)")
+        print("登録済みのアクションはありません (登録: add-cli / add-http / add-mcp)")
         return 0
     for name in sorted(acts):
         d = acts[name]
@@ -304,15 +346,10 @@ def cmd_add_cli(args: argparse.Namespace) -> int:
                          "例: python -X utf8 action_admin.py add-cli convert_file --desc \"ファイル変換\" --ext .html "
                          "-- C:\\path\\to\\mytool\\mytool.exe --in '{input}' --out '{output}'\n"
                          "(Windows PowerShell 5.1 で -- が渡らない場合は '--' と引用符で囲んでください)")
-    env: Dict[str, str] = {}
-    for item in args.env:
-        key, sep, value = item.partition("=")
-        if not sep or not key:
-            raise AdminError(f"--env は K=V の形で指定してください: {item}")
-        env[key] = value
     defn: Dict[str, Any] = {
         "type": "cli", "description": args.desc, "argv": [_resolve_exe(command[0]), *command[1:]],
-        "cwd": _resolve_cwd(args.cwd), "output_ext": _norm_ext(args.ext), "stdin": bool(args.stdin), "env": env,
+        "cwd": _resolve_cwd(args.cwd), "output_ext": _norm_ext(args.ext), "stdin": bool(args.stdin),
+        "env": _parse_env(args.env),
     }
     if args.timeout is not None:
         defn["timeout_sec"] = args.timeout
@@ -358,6 +395,47 @@ def cmd_add_http(args: argparse.Namespace) -> int:
         defn["body"] = body
     if args.body_text is not None:
         defn["body_text"] = args.body_text
+    if args.response is not None:
+        defn["response"] = args.response
+    if args.timeout is not None:
+        defn["timeout_sec"] = args.timeout
+    if args.input is not None:
+        defn["input"] = args.input
+    return _register(args.name, defn, args.force)
+
+
+def cmd_add_mcp(args: argparse.Namespace) -> int:
+    _check_name(args.name)
+    command: List[str] = args.command_argv
+    if not command:
+        raise AdminError("MCP サーバー (stdio) の起動コマンドを -- の後ろに書いてください。\n"
+                         "例: python -X utf8 action_admin.py add-mcp summarize --desc \"要約\" --tool summarize "
+                         "--arg 'text={text}' -- C:\\path\\to\\server.exe --stdio\n"
+                         "(Windows PowerShell 5.1 で -- が渡らない場合は '--' と引用符で囲んでください)")
+    if any(actions.has_placeholder(arg) for arg in command):
+        raise AdminError("MCP サーバーの起動コマンド (-- の後ろ) にはプレースホルダを使えません。"
+                         "{text} などを置換するのは --arg / --args-file の値 (ツールの引数) だけです。")
+    env = _parse_env(args.env)
+    if any(actions.has_placeholder(value) for value in env.values()):
+        raise AdminError("--env の値にはプレースホルダを使えません (置換するのは --arg / --args-file の値だけです)")
+    arguments: Dict[str, Any] = {}
+    if args.args_file:
+        loaded = _load_json_file(args.args_file, "--args-file")
+        if not isinstance(loaded, dict):
+            raise AdminError("--args-file の中身は JSON のオブジェクト (ツールの arguments) にしてください")
+        arguments.update(loaded)
+    for item in args.arg:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise AdminError(f"--arg は K=V の形で指定してください: {item}")
+        arguments[key] = _field_value(value)
+    ext = _norm_ext(args.ext)
+    if args.response == "file" and not ext:
+        raise AdminError("--response file には --ext (保存するファイルの拡張子。.txt / .png など) が必要です")
+    defn: Dict[str, Any] = {
+        "type": "mcp", "description": args.desc, "tool": args.tool, "arguments": arguments, "output_ext": ext,
+        "server": {"argv": [_resolve_exe(command[0]), *command[1:]], "cwd": _resolve_cwd(args.cwd), "env": env},
+    }
     if args.response is not None:
         defn["response"] = args.response
     if args.timeout is not None:
@@ -433,7 +511,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     if problem:
         raise AdminError(f"{problem} (--text または --input-file で指定してください)")
     output_abs = test_dir / f"output-{stamp}{defn['output_ext']}" if actions.produces_output(defn) else None
-    run_json = test_dir / f"run-{stamp}.json" if defn["type"] == "http" else None
+    run_json = test_dir / f"run-{stamp}.json" if defn["type"] in ("http", "mcp") else None
     argv, cwd, env, stdin = actions.build_invocation(defn, text=text, input_abs=input_abs, output_abs=output_abs,
                                                      workspace=workspace, run_json_path=run_json)
 
@@ -446,7 +524,15 @@ def cmd_test(args: argparse.Namespace) -> int:
     for i, arg in enumerate(argv):
         print(f"  [{i}] {_esc(_preview(arg, ARG_PREVIEW_CHARS))}")
     print(f"Stdin       : {f'{len(stdin)} bytes' if stdin else 'なし'}")
-    if run_json is not None:
+    if run_json is not None and defn["type"] == "mcp":
+        request = json.loads(run_json.read_text(encoding="utf-8"))
+        print("MCP server  :")
+        for i, arg in enumerate(request["server"]["argv"]):
+            print(f"  [{i}] {_esc(_preview(arg, ARG_PREVIEW_CHARS))}")
+        print(f"Server cwd  : {request['server']['cwd']}")
+        print(f"Tool        : {_esc(request['tool'])}")
+        print(f"Arguments   : {_esc(_preview(json.dumps(request['arguments'], ensure_ascii=False), BODY_PREVIEW_CHARS))}")
+    elif run_json is not None:
         request = json.loads(run_json.read_text(encoding="utf-8"))
         print(f"Request     : {request['method']} {_esc(_preview(request['url'], ARG_PREVIEW_CHARS))}")
         for key, value in request["headers"].items():
@@ -542,6 +628,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="同名の定義を上書きする")
     p.set_defaults(func=cmd_add_http)
 
+    p = sub.add_parser("add-mcp", help="ローカル MCP サーバー (stdio) の 1 ツールを登録 (起動コマンドは -- の後ろ)",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       epilog=PLACEHOLDER_HELP + "add-mcp で置換するのは --arg / --args-file の値だけ "
+                       "(起動コマンド・--cwd・--env には使えない)。\n",
+                       usage="%(prog)s <name> --desc TEXT --tool NAME [options] -- <exe> <args...>")
+    p.add_argument("name", help="アクション名 (英小文字で始まり英小文字・数字・_、32 文字以内)")
+    p.add_argument("--desc", required=True, help="Gemini に見せる説明")
+    p.add_argument("--tool", required=True, help="呼び出す MCP ツールの名前 (tools/call の name。固定)")
+    p.add_argument("--cwd", help="サーバーの作業ディレクトリ (省略時は作業フォルダ。プレースホルダ不可)")
+    p.add_argument("--arg", action="append", default=[], metavar="K=V",
+                   help="ツールの引数 (arguments) のフィールド (複数可)。値の型の規則は add-http の --field と同じ。"
+                        "{text} などは値の中だけで置換される")
+    p.add_argument("--args-file", help="arguments のひな形 JSON ファイル (オブジェクト。--arg で上書き・追加できる)")
+    p.add_argument("--input", choices=actions.INPUT_MODES, help=input_help)
+    p.add_argument("--response", choices=actions.RESPONSE_MODES,
+                   help="text: ツールの結果をテキストとして返す / file: 結果 (最初の画像・音声などのバイナリ、無ければ"
+                        "テキスト) を出力ファイルに保存 (--ext 必須)。省略時は --ext があれば file、無ければ text")
+    p.add_argument("--ext", help="出力ファイルの拡張子 (.txt / .png など)。--response file のとき必須")
+    p.add_argument("--timeout", type=int, help=timeout_help)
+    p.add_argument("--env", action="append", default=[], metavar="K=V",
+                   help="サーバーに渡す追加の環境変数 (複数可。プレースホルダ不可)")
+    p.add_argument("--force", action="store_true", help="同名の定義を上書きする")
+    p.set_defaults(func=cmd_add_mcp)
+
     p = sub.add_parser("remove", help="アクションを削除")
     p.add_argument("name")
     p.set_defaults(func=cmd_remove)
@@ -562,7 +672,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             stream.reconfigure(errors="backslashreplace")
     raw_args = list(sys.argv[1:] if argv is None else argv)
     command: List[str] = []
-    if raw_args[:1] == ["add-cli"] and "--" in raw_args:
+    if raw_args[:1] in (["add-cli"], ["add-mcp"]) and "--" in raw_args:
         cut = raw_args.index("--")
         raw_args, command = raw_args[:cut], raw_args[cut + 1:]
     parser = build_parser()
@@ -571,6 +681,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "add-cli":
             parser.error(f"認識できない引数: {' '.join(extras)}\n"
                          "実行するコマンドは -- の後ろに書いてください (例: ... -- C:\\path\\to\\mytool\\mytool.exe '{text}')。"
+                         "Windows PowerShell 5.1 で -- が渡らない場合は '--' と引用符で囲んでください。")
+        if args.command == "add-mcp":
+            parser.error(f"認識できない引数: {' '.join(extras)}\n"
+                         "MCP サーバーの起動コマンドは -- の後ろに書いてください (例: ... -- C:\\path\\to\\server.exe --stdio)。"
                          "Windows PowerShell 5.1 で -- が渡らない場合は '--' と引用符で囲んでください。")
         parser.error(f"認識できない引数: {' '.join(extras)}")
     args.command_argv = command

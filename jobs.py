@@ -49,10 +49,15 @@ job_submit の continue_from に終了済みジョブを指定すると、同じ
 同時件数に数えず、予約自体を MAX_SCHEDULED_JOBS 件までにする。action_run の after も同じ仕組み。
 
 外部ソフト連携 (直接編集モード): 運用者が action_admin.py で actions.json に登録したアクション (CLI / ローカル
-HTTP) を action_run で実行する (mode "action"、engine "action"、承認なしで自動開始、同時 MAX_ACTION_JOBS 件)。
-出力は作業フォルダの outputs/<name>/<job_id><ext>。outputs は編集ジョブのスナップショット・差分から除く。
+HTTP / ローカル MCP サーバーの 1 ツール) を action_run で実行する (mode "action"、engine "action"、承認なしで
+自動開始、同時 MAX_ACTION_JOBS 件)。出力は作業フォルダの outputs/<name>/<job_id><ext>。outputs は編集ジョブの
+スナップショット・差分から除く。
 
 job_wait は指定したジョブ (最大 WAIT_MAX_IDS 件) がすべて終わるか、時間切れ (最大 WAIT_MAX_SEC 秒) まで待つ。
+直接編集モードの job_submit / action_run は wait_sec (0〜WAIT_MAX_SEC 秒、既定 0) を受け取り、提出に成功した自動開始の
+ジョブをその場で (ロックを持たずに) 最大 wait_sec 秒待つ: 終われば job_get の要約 + waited_sec、終わらなければ提出応答
+(job_id・その時点の state) + waited_sec を返す。承認待ち・予約中のジョブと、同時待機数 (MAX_WAITERS) が埋まって
+いるときは待たずに返す (waited_sec 0)。提出・終了のたびにランナーを起こす (_wake) ので開始待ちは短い。
 job_get は直接編集モードの MCP からの呼び出しでは既定で要約 (detail="summary") を返す。
 
 ワーカー CLI の場所: 環境変数 MCP_CLAUDE_PATH / MCP_CODEX_PATH (絶対パス) があればそれを使い、無ければ既定の
@@ -120,7 +125,7 @@ LIST_MAX_LIMIT = 50
 WAIT_DEFAULT_SEC = 30             # job_wait の既定の待ち時間 (秒)
 WAIT_MAX_SEC = 45                 # job_wait の上限 (MCP クライアントの応答待ちより短くする)
 WAIT_MAX_IDS = 5                  # job_wait で一度に待てるジョブ数
-MAX_WAITERS = 4                   # 同時に待機できる job_wait の数 (超えたら待たずに返す)
+MAX_WAITERS = 4                   # 同時に待機できる job_wait / wait_sec の数 (超えたら待たずに返す)
 MAX_SCHEDULED_JOBS = 5            # 予約実行 (未終了ジョブへの continue_from / action_run の after) の同時件数
 TIMEOUT_MIN_MAX = 60              # job_submit の timeout_min の上限 (分)
 SUMMARY_RESULT_CHARS = 4000       # job_get detail="summary" のレポート本文の上限
@@ -1521,6 +1526,26 @@ ENGINE_PROPERTY: Dict[str, Any] = {
 }
 
 
+# job_submit の wait_sec (直接編集モードのみ)。action_run の wait_sec は actions.ACTION_TOOLS に同じ範囲で定義する
+WAIT_SEC_PROPERTY: Dict[str, Any] = {
+    "type": "integer", "minimum": 0, "maximum": WAIT_MAX_SEC, "default": 0,
+    "description": (
+        f"Seconds to wait for the job to finish before replying (0-{WAIT_MAX_SEC}; default 0 = reply at once). "
+        "If it finishes in time, the reply is its job_get summary (detail 'summary') plus waited_sec; otherwise "
+        "job_id, the current state and waited_sec (then call job_wait). A job that waits for the operator's "
+        "approval or is scheduled (continue_from an unfinished job) replies at once, as does a call made while too "
+        "many waits are already in progress."
+    ),
+}
+
+
+def _checked_wait_sec(value: Any) -> int:
+    """job_submit / action_run の wait_sec (0〜WAIT_MAX_SEC の整数。bool・小数・文字列・null は不可)。"""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= WAIT_MAX_SEC:
+        raise _invalid(f"wait_sec must be an integer 0-{WAIT_MAX_SEC}")
+    return value
+
+
 def describe_defaults(gpt: bool = False, table: Optional[Mapping[str, Mapping[str, Any]]] = None) -> str:
     """engine / mode ごとの既定の model / effort (ツールや initialize の説明文用)。table を渡せばその既定値
     (models.json を読んだ表)、省略時は組み込み表。"""
@@ -1563,7 +1588,9 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
             "or higher effort for hard ones). model takes a model id or a short alias such as 'opus' (model_list "
             "shows them); unlisted model ids are passed through as they are. "
             f"timeout_min sets this job's time limit (1-{TIMEOUT_MIN_MAX} minutes; default "
-            f"{RUN_TIMEOUT_SEC // 60}; not inherited by continue_from). Use job_wait to wait for jobs to finish."
+            f"{RUN_TIMEOUT_SEC // 60}; not inherited by continue_from). wait_sec (0-{WAIT_MAX_SEC}) waits for the "
+            "job in the same call and returns its result if it finishes in time; otherwise use job_wait to wait "
+            "for jobs to finish."
         )
         props["instruction"]["description"] = ("What to change in the workspace (with mode 'research': what to "
                                                "investigate, review or answer).")
@@ -1658,6 +1685,7 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
             "description": (f"Time limit for this job in minutes (1-{TIMEOUT_MIN_MAX}; default "
                             f"{RUN_TIMEOUT_SEC // 60}). Not inherited by continue_from."),
         }
+        props["wait_sec"] = copy.deepcopy(WAIT_SEC_PROPERTY)
         tools.append(copy.deepcopy(JOB_WAIT_TOOL))
         tools.append(copy.deepcopy(MODEL_LIST_TOOL))
     return tools
@@ -1786,6 +1814,9 @@ class JobManager:
         self._procs: Dict[str, Any] = {}                      # 実行中ジョブの子プロセス (進捗の取得用)
         self._progress_cache: Dict[str, Tuple[int, Dict[str, Any]]] = {}  # job_id -> (stdout の長さ, progress)
         self._stop = threading.Event()
+        # ランナーを次の poll_interval を待たずに起こす (提出・ジョブの終了・停止時に set する)。wait_sec で待つ
+        # ジョブの開始と、予約ジョブの解放を早める
+        self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock_fd: Optional[int] = None  # .jobs のプロセス間排他ロック (ゲートウェイの寿命の間保持)
 
@@ -1859,6 +1890,7 @@ class JobManager:
         """実行中のジョブは子孫ごと止めて failed (gateway_shutdown) にする。ロックは必ず解放する。"""
         try:
             self._stop.set()
+            self._wake.set()  # ランナーの待機を終わらせる (_stop を見てループを抜ける)
             with self._lock:
                 self._done.notify_all()  # 待機中の job_wait を起こす (_stop を見て返る)
             deadline = time.monotonic() + timeout
@@ -1881,8 +1913,8 @@ class JobManager:
 
     def tool_arguments(self, name: str) -> Optional[Tuple[frozenset, frozenset]]:
         """ツールの (必須, 任意) 引数。job_submit の任意引数は設定で決まる
-        (engine は GPT 有効時、mode / continue_from / model / effort / timeout_min は直接編集モードのときだけ)。
-        job_get の detail と job_wait / model_list は直接編集モードのときだけ。"""
+        (engine は GPT 有効時、mode / continue_from / model / effort / timeout_min / wait_sec は直接編集モードの
+        ときだけ)。job_get の detail と job_wait / model_list は直接編集モードのときだけ。"""
         direct = self.workspace_root is not None
         if name == "job_wait":
             return (frozenset({"job_ids"}), frozenset({"timeout_sec"})) if direct else None
@@ -1897,7 +1929,7 @@ class JobManager:
             if self.gpt_enabled:
                 extra.add("engine")
             if direct:
-                extra |= {"mode", "continue_from", "model", "effort", "timeout_min"}
+                extra |= {"mode", "continue_from", "model", "effort", "timeout_min", "wait_sec"}
             optional = optional | frozenset(extra)
         elif name == "job_get" and direct:
             optional = optional | frozenset({"detail"})
@@ -1924,9 +1956,11 @@ class JobManager:
             if "timeout_min" in arguments and (isinstance(arguments["timeout_min"], bool)
                                                or not isinstance(arguments["timeout_min"], int)):
                 raise _invalid("timeout_min must be an integer")
-            return self.submit(arguments["instruction"], arguments.get("engine"), arguments.get("mode"),
-                               arguments.get("continue_from"), arguments.get("model"), arguments.get("effort"),
-                               arguments.get("timeout_min"))
+            wait_sec = _checked_wait_sec(arguments.get("wait_sec", 0))  # 提出前に確かめる (不正ならジョブを作らない)
+            result = self.submit(arguments["instruction"], arguments.get("engine"), arguments.get("mode"),
+                                 arguments.get("continue_from"), arguments.get("model"), arguments.get("effort"),
+                                 arguments.get("timeout_min"))
+            return self._wait_after_submit(result, wait_sec)
         if name == "job_wait":
             return self.wait(arguments["job_ids"], arguments.get("timeout_sec", WAIT_DEFAULT_SEC))
         if name == "model_list":
@@ -1955,15 +1989,17 @@ class JobManager:
                 raise _invalid("action_list takes no arguments")
             return self.list_actions()
         if name == "action_run":
-            allowed = ("name", "text", "input_path", "after")
-            if "name" not in arguments or not set(arguments) <= set(allowed):
+            strings = ("name", "text", "input_path", "after")
+            if "name" not in arguments or not set(arguments) <= {*strings, "wait_sec"}:
                 raise _invalid("action_run takes exactly these arguments: name, text (optional), "
-                               "input_path (optional), after (optional)")
-            for key in allowed:
+                               "input_path (optional), after (optional), wait_sec (optional)")
+            for key in strings:
                 if key in arguments and not isinstance(arguments[key], str):
                     raise _invalid(f"{key} must be a string")
-            return self.submit_action(arguments["name"], arguments.get("text"), arguments.get("input_path"),
-                                      arguments.get("after"))
+            wait_sec = _checked_wait_sec(arguments.get("wait_sec", 0))  # 提出前に確かめる (不正ならジョブを作らない)
+            result = self.submit_action(arguments["name"], arguments.get("text"), arguments.get("input_path"),
+                                        arguments.get("after"))
+            return self._wait_after_submit(result, wait_sec)
         raise _invalid("Unknown tool")
 
     def submit(self, instruction: Any, engine: Any = None, mode: Any = None, continue_from: Any = None,
@@ -2125,6 +2161,7 @@ class JobManager:
                                     is_error=True)
             self._active[job_id] = rec
             self._cancel[job_id] = threading.Event()
+            self._wake.set()  # 自動開始のジョブを次の poll_interval を待たずに始める
         payload: Dict[str, Any] = {"job_id": job_id, "state": PENDING, "engine": engine, "mode": task,
                                    "model": model, "effort": effort}
         if continue_from is not None:
@@ -2248,23 +2285,7 @@ class JobManager:
                 ids.append(job_id)
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 0 <= timeout_sec <= WAIT_MAX_SEC:
             raise _invalid(f"timeout_sec must be an integer 0-{WAIT_MAX_SEC}")
-        started = time.monotonic()
-        with self._lock:
-            crowded = self._waiters >= MAX_WAITERS
-            if not crowded:
-                self._waiters += 1
-                try:
-                    deadline = started + timeout_sec
-                    # 終端になったジョブは _active から外れる (_finalize が通知する)。not_found も _active にない
-                    while any(j in self._active for j in ids) and not self._stop.is_set():
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        self._done.wait(remaining)
-                finally:
-                    self._waiters -= 1
-            live = {j: dict(self._active[j]) for j in ids if j in self._active}
-        waited = 0 if crowded else int(time.monotonic() - started)
+        crowded, waited, live = self._wait_ids(ids, timeout_sec)
         items: List[Dict[str, Any]] = []
         for job_id in ids:
             rec = live.get(job_id) or self._read_rec(job_id)
@@ -2277,6 +2298,75 @@ class JobManager:
                                   "returned without waiting. jobs shows the current state; try again shortly.")
         elif not done:
             payload["message"] = "Not all jobs have finished yet. Call job_wait again to keep waiting."
+        return _tool_result(payload)
+
+    def _wait_ids(self, job_ids: Sequence[str], timeout_sec: float
+                  ) -> Tuple[bool, int, Dict[str, Dict[str, Any]]]:
+        """job_ids (形式は確認済み) がすべて _active から外れる (終端、または not_found) か、timeout_sec が過ぎるか、
+        ゲートウェイが止まるまで待つ。(crowded, waited_sec, live) を返す。crowded は同時待機数が MAX_WAITERS に
+        達していて待たなかったこと (waited_sec は 0)。live はまだ終わっていないジョブ (job_id -> rec の写し)。
+        self._lock を保持せずに呼ぶこと (待つ間は Condition がロックを手放すが、提出の途中などでは呼ばない)。"""
+        started = time.monotonic()
+        with self._lock:
+            crowded = self._waiters >= MAX_WAITERS
+            if not crowded:
+                self._waiters += 1
+                try:
+                    deadline = started + timeout_sec
+                    # 終端になったジョブは _active から外れる (_finalize が通知する)。not_found も _active にない
+                    while any(j in self._active for j in job_ids) and not self._stop.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._done.wait(remaining)
+                finally:
+                    self._waiters -= 1
+            live = {j: dict(self._active[j]) for j in job_ids if j in self._active}
+        waited = 0 if crowded else int(time.monotonic() - started)
+        return crowded, waited, live
+
+    def _wait_after_submit(self, result: Dict[str, Any], wait_sec: int) -> Dict[str, Any]:
+        """job_submit / action_run の wait_sec。提出に成功した自動開始のジョブが終わるまで最大 wait_sec 秒待つ
+        (submit / submit_action がロックを手放した後、ロックを持たずに呼ぶ)。
+        * wait_sec 0 または提出の失敗 (isError): 提出の応答をそのまま返す (従来どおり)
+        * 承認待ち (auto_start でない) / 予約中 (wait_for あり): 開始時期が決まらないので待たない (waited_sec 0)
+        * 終端になった: job_get (detail="summary") の内容 + waited_sec
+        * 終わらなかった / 同時待機数 (MAX_WAITERS) が埋まっていて待たなかった: 提出の応答 (state はその時点の値)
+          + waited_sec (待たなかったときは 0) と、job_wait で待ち続ける案内"""
+        if wait_sec <= 0 or result.get("isError"):
+            return result
+        try:
+            payload = json.loads(result["content"][0]["text"])
+        except (KeyError, IndexError, TypeError, ValueError):
+            return result
+        job_id = payload.get("job_id") if isinstance(payload, dict) else None
+        if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+            return result
+        with self._lock:
+            live = self._active.get(job_id)
+            waitable = live is None or (bool(live.get("auto_start")) and not live.get("wait_for"))
+        if not waitable:
+            payload["waited_sec"] = 0  # message は承認待ち / 予約中の説明のまま
+            return _tool_result(payload)
+        crowded, waited, still = self._wait_ids([job_id], wait_sec)
+        if job_id not in still:
+            rec = self._read_rec(job_id)
+            if rec is not None and rec.get("state") in TERMINAL:
+                out = self._describe(rec, "summary")
+                out["waited_sec"] = waited
+                return _tool_result(out)
+        current = still.get(job_id)
+        if current is not None:
+            payload["state"] = current.get("state")
+        payload["waited_sec"] = waited
+        if crowded:
+            payload["message"] = (f"Submitted, but not waited for: too many waits are already in progress (limit "
+                                  f"{MAX_WAITERS}). Call job_wait with this job_id to wait for the result.")
+        elif current is not None:
+            payload["message"] = (f"Not finished after waiting {waited} s. Call job_wait with this job_id to keep "
+                                  "waiting (or job_get for its current state).")
+        else:
+            payload["message"] = "The job's state could not be read. Call job_get with this job_id."
         return _tool_result(payload)
 
     def list_models(self) -> Dict[str, Any]:
@@ -2428,6 +2518,7 @@ class JobManager:
                                     is_error=True)
             self._active[job_id] = rec
             self._cancel[job_id] = threading.Event()
+            self._wake.set()  # 次の poll_interval を待たずに始める
         payload: Dict[str, Any] = {"job_id": job_id, "state": PENDING, "engine": ENGINE_ACTION,
                                    "mode": TASK_ACTION, "action": name}
         if output_path is not None:
@@ -2493,7 +2584,8 @@ class JobManager:
                 self._progress_cache.pop(job_id, None)
                 self._parent_misses.pop(job_id, None)
             with self._lock:
-                self._done.notify_all()  # job_wait を起こす
+                self._done.notify_all()  # job_wait / wait_sec を起こす
+            self._wake.set()  # このジョブを待つ予約ジョブ・空いた枠を待つジョブをすぐ進める
 
     def _slot_problem(self, task: str, scheduled: bool) -> Optional[Dict[str, Any]]:
         """提出できなければ busy の応答。予約 (scheduled) は種類ごとの枠を使わず、予約数の上限だけを見る。
@@ -2780,11 +2872,14 @@ class JobManager:
 
     def _run_loop(self) -> None:
         while not self._stop.is_set():
+            # _tick より前に下ろす: _tick の最中の提出・終了 (_wake.set) は次の待機をすぐ終わらせる
+            self._wake.clear()
             try:
                 self._tick()
             except Exception as exc:  # noqa: BLE001 - ランナーは止めない
                 _log(f"runner error: {exc!r}")
-            self._stop.wait(self.poll_interval)
+            # 承認 (approval.json) は外から書かれるので poll_interval ごとにも見る。shutdown も _wake を set する
+            self._wake.wait(self.poll_interval)
 
     def _read_decision(self, rec: Mapping[str, Any]) -> Optional[Tuple[str, Optional[str]]]:
         path = self.root / rec["job_id"] / "approval.json"

@@ -223,10 +223,10 @@ def check_static() -> None:
           set(plain_dummy["job_submit"]["inputSchema"]["properties"]) == {"instruction"})
     check("dummy mode with GPT: job_submit takes instruction + engine only (no mode/continue_from/model/effort)",
           set(dummy_gpt["job_submit"]["inputSchema"]["properties"]) == {"instruction", "engine"})
-    check("direct mode without GPT: job_submit adds mode / continue_from / model / effort / timeout_min, but no "
-          "engine",
+    check("direct mode without GPT: job_submit adds mode / continue_from / model / effort / timeout_min / wait_sec, "
+          "but no engine",
           set(plain_direct["job_submit"]["inputSchema"]["properties"])
-          == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min"})
+          == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min", "wait_sec"})
     check("direct-mode job tools (with and without GPT) end with job_wait + model_list; dummy mode has neither",
           list(gpt) == list(plain_direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait",
                                               "model_list"]
@@ -237,8 +237,9 @@ def check_static() -> None:
           and "gpt research gpt-6-luna / xhigh" in props["model"]["description"]
           and "gpt edit" not in plain_direct["job_submit"]["description"], props["model"]["description"])
     check("direct mode with GPT: job_submit takes instruction + optional engine / mode / continue_from / model / "
-          "effort / timeout_min (1-60); still no path/cwd/argv/env",
-          set(props) == {"instruction", "engine", "mode", "continue_from", "model", "effort", "timeout_min"}
+          "effort / timeout_min (1-60) / wait_sec; still no path/cwd/argv/env",
+          set(props) == {"instruction", "engine", "mode", "continue_from", "model", "effort", "timeout_min",
+                         "wait_sec"}
           and props["timeout_min"].get("type") == "integer" and props["timeout_min"].get("minimum") == 1
           and props["timeout_min"].get("maximum") == jobs.TIMEOUT_MIN_MAX == 60
           and schema["required"] == ["instruction"] and props["engine"]["enum"] == ["claude", "gpt"]

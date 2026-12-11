@@ -16,7 +16,7 @@ Tailscale Funnel  https://<host>.<tailnet>.ts.net
   ▼
 public_server.py  127.0.0.1:8766  (OAuth server + MCP endpoint /mcp)
   ▼
-Jobs: Claude Code / Codex CLI / registered actions  →  one workspace folder (e.g. C:\workspace)
+Jobs: Claude Code CLI / Codex CLI / registered actions  →  one workspace folder (e.g. C:\workspace)
 ```
 
 Setup is five things: a Python venv, a Funnel URL, an encrypted config (password + client secret), the server
@@ -70,14 +70,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-public.ps1 -Base
 # Validate only (prints no secrets)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -CheckConfig
 
-# Start: Claude Code only
+# Start: Claude Code CLI only
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace"
 
-# Start: Claude Code + Codex (Codex jobs wait for your local approval)
+# Start: Claude Code CLI + Codex CLI (Codex CLI jobs wait for your local approval)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt
 ```
 
-With `-EnableGpt`, Codex jobs wait up to 30 minutes for you to approve them locally:
+With `-EnableGpt`, Codex CLI jobs (`engine="gpt"`) wait up to 30 minutes for you to approve them locally:
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 job_admin.py list
@@ -88,7 +88,7 @@ With `-EnableGpt`, Codex jobs wait up to 30 minutes for you to approve them loca
 #### Optional and not recommended: `-GptAutoStart`
 
 > [!WARNING]
-> `-GptAutoStart` (requires `-EnableGpt`) makes Codex jobs start **without** your local approval. Codex's sandbox can
+> `-GptAutoStart` (requires `-EnableGpt`) makes Codex CLI jobs start **without** your local approval. Codex CLI's sandbox can
 > **read files outside the workspace**, so anyone holding a token could then have GPT read other files your Windows
 > user can read — credentials and the bridge's own `.private\` folder included — and return them in the report.
 > Read [SECURITY.md](SECURITY.md) first, and add it only if that risk is acceptable to you:
@@ -125,6 +125,8 @@ tools. Examples:
 | "In parallel, have GPT research current best practices for retry logic and cite sources." | `job_submit(engine="gpt", mode="research")` |
 | "Continue the last job: also add tests." | `job_submit(continue_from=<job_id>)` (resumes the same session) |
 | "When that edit finishes, count the lines of `app.py`." | `action_run(name="count_lines", input_path="app.py", after=<job_id>)` |
+| "Count the lines of `app.py` and tell me right away." | `action_run(name="count_lines", input_path="app.py", wait_sec=30)` |
+| "Quickly ask Claude what `utils.py` does." | `job_submit(mode="research", wait_sec=45)` |
 | "Use a lighter model with low effort for this rename." | `job_submit(model=..., effort="low")` |
 | "Give this big refactor 45 minutes." | `job_submit(timeout_min=45)` |
 | "What is running right now? Cancel the research job." | `job_list(state="active")`, `job_cancel` |
@@ -132,13 +134,18 @@ tools. Examples:
 Tips:
 
 - Ask Gemini to **wait with `job_wait`** rather than poll; it returns as soon as the jobs finish (max 45 s per call).
+- For short research jobs and actions, `job_submit` / `action_run` take **`wait_sec`** (0–45 s, default 0): the call
+  waits for the job and returns its result in one step. If the job is not done in time, Gemini gets the `job_id` and
+  state and continues with `job_wait`. Jobs waiting for GPT approval or scheduled with `continue_from` / `after`
+  return immediately.
 - `job_get` returns a **summary** by default to save Gemini's context; ask for "the full diff" when you need it.
 - Edits are written straight into the workspace and are **not rolled back** on failure or cancel. Use git in the
   workspace if you want an undo button.
 
 ## 5. Registering your own tools (`action_admin.py`)
 
-Actions are commands or `127.0.0.1` HTTP APIs you register once; Gemini can then run them with `action_run`.
+Actions are commands, `127.0.0.1` HTTP APIs, or one fixed tool of a local stdio MCP server, registered once; Gemini
+can then run them with `action_run`.
 `actions.json` is re-read on every run, so **no restart is needed**. In PowerShell, always wrap placeholders in
 single quotes (`'{input}'`), otherwise the braces disappear.
 
@@ -163,14 +170,34 @@ bridge), `{workspace}` (absolute workspace path).
   --url "http://127.0.0.1:8000/api/generate" `
   --field prompt='{text}' --field max_items=20 --response file --ext .json
 
+# summarize: call the "summarize" tool of a local stdio MCP server (server command after --)
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-mcp summarize `
+  --desc "Summarize text with the local MCP server" `
+  --tool summarize --arg 'text={text}' --timeout 120 `
+  -- "C:\path\to\server.exe" --stdio
+
 # Try, inspect, remove
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test count_lines --input-file "C:\workspace\README.md"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test convert_file --input-file "C:\workspace\README.md"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test local_api --text "hello"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test summarize --text "hello"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py list
 .\.venv\Scripts\python.exe -X utf8 action_admin.py show convert_file
 .\.venv\Scripts\python.exe -X utf8 action_admin.py remove convert_file
 ```
+
+About MCP actions (`add-mcp`):
+
+- One action is **one fixed tool of one server**. Gemini cannot pick another tool or change the server command.
+- Each run is **stateless**: the bridge starts the server, sends `initialize`, calls the tool once with
+  `tools/call`, and closes the server again. Nothing is kept between runs.
+- Requests from the server back to the client (`sampling`, `elicitation`, `roots`) are refused.
+- Placeholders work only in the values of `--arg` / `--args-file` (the tool's `arguments`); never in the server
+  command, `--cwd` or `--env`.
+- `--response text` (default) returns the tool's text; `--response file --ext .png` saves the first image/audio
+  item (or the text) to the output file.
+- Use an **installed, version-pinned** server executable. Do not register `npx -y pkg@latest` or similar: it
+  downloads and runs whatever is newest on every call.
 
 Outputs go to `<workspace>\outputs\<action_name>\<job_id><ext>`; `outputs\` is excluded from edit-job snapshots and
 diffs. See [actions.example.json](actions.example.json) for the file format and [ARCHITECTURE.md](ARCHITECTURE.md#6-actionsjson)
@@ -181,11 +208,11 @@ runner) runs code the AI can edit, with your rights and outside any sandbox — 
 ## 6. Auto-start and logs
 
 ```powershell
-# Claude Code only (default)
+# Claude Code CLI only (default)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace"
-# Optional: also Codex (GPT); jobs wait for approval with job_admin.py
+# Optional: also Codex CLI (engine="gpt"); jobs wait for approval with job_admin.py
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt
-# Optional: Codex jobs also start without approval (read SECURITY.md first)
+# Optional: Codex CLI jobs also start without approval (read SECURITY.md first)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
@@ -195,7 +222,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninsta
 - `-Install` registers a Task Scheduler task `gemini-local-agent-orchestrator` that runs at your logon (30 s delay),
   only while you are logged on, with `-LogFile logs\public-server.log`. `-EnableGpt` / `-GptAutoStart` are passed to
   the server only if you give them to `-Install` (`-GptAutoStart` requires `-EnableGpt`); by default only Claude Code
-  is enabled. It restarts up to 3 times on failure. Run `-Install` again to change the workspace or the GPT switches.
+  CLI is enabled. It restarts up to 3 times on failure. Run `-Install` again to change the workspace or the GPT switches.
   Start it now with `Start-ScheduledTask -TaskName gemini-local-agent-orchestrator`.
 - `-Status` shows the task state, who listens on port 8766, and the last 20 log lines.
 - Logs: `logs\public-server.log` (rotated to `.1` at startup when over 5 MB). It contains method, path, status and

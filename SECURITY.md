@@ -12,11 +12,11 @@ misuse. Read this page before enabling direct-edit mode. Technical details are i
 | Closed off (security) | Kept easy (convenience) |
 | --- | --- |
 | OAuth 2.0 with PKCE S256, one pre-registered client, operator password with lockout | Sign in once; 30-day sliding refresh token survives server / PC restarts |
-| Single scope `mcp:bridge`, exact-match redirect URIs on Google's official hosts only | No per-job approval for Claude Code and actions (optionally for Codex too) |
-| One operator-chosen workspace folder; secrets-like names hidden | Parallel jobs: 1 edit + 2 research + 1 action |
-| Claude Code limited to `Read,Edit,Write` (edit) or `Read` (research); no shell, no MCP | Scheduling (`continue_from` / `after`), session resume and cross-engine handoff |
-| Only commands / local URLs the operator registered in `actions.json` | Register a tool once, use it from Gemini with no restart |
-| Server bound to `127.0.0.1`; secrets DPAPI-encrypted; tokens stored as hashes only | `autostart.ps1` starts the server at logon (Claude Code only unless you add `-EnableGpt`) |
+| Single scope `mcp:bridge`, exact-match redirect URIs on Google's official hosts only | No per-job approval for Claude Code CLI and actions (optionally for Codex CLI too) |
+| One operator-chosen workspace folder; secrets-like names hidden | Parallel jobs: 1 edit + 2 research + 1 action; `wait_sec` returns short results in one call |
+| Claude Code CLI limited to `Read,Edit,Write` (edit) or `Read` (research); no shell, no MCP | Scheduling (`continue_from` / `after`), session resume and cross-engine handoff |
+| Only commands / local URLs / single tools of local stdio MCP servers the operator registered in `actions.json` | Register a tool once, use it from Gemini with no restart |
+| Server bound to `127.0.0.1`; secrets DPAPI-encrypted; tokens stored as hashes only | `autostart.ps1` starts the server at logon (Claude Code CLI only unless you add `-EnableGpt`) |
 
 ## 2. What is reachable from the Internet
 
@@ -38,21 +38,23 @@ never be exposed. Your Tailscale account itself is part of the trust boundary.
 secret **and** your password. Such a party can, without further confirmation on the PC:
 
 - List, read and search files in the workspace (except the hidden names below).
-- Have Claude Code **create, modify or delete any file in the workspace**.
-- Have Claude Code read files in the workspace and report their contents back.
-- Run every action registered in `actions.json`, with any `text` / `input_path` the action accepts.
-- With `-EnableGpt -GptAutoStart`: have Codex edit the workspace, **run commands inside its sandbox**, and — because
+- Have Claude Code CLI **create, modify or delete any file in the workspace**.
+- Have Claude Code CLI read files in the workspace and report their contents back.
+- Run every action registered in `actions.json`, with any `text` / `input_path` the action accepts (for an MCP
+  action: call its one registered tool with those values substituted into the registered `arguments`).
+- With `-EnableGpt -GptAutoStart`: have Codex CLI edit the workspace, **run commands inside its sandbox**, and — because
   its sandbox can read outside the workspace — **read files elsewhere on the PC that your Windows user can read**.
 - In research mode with GPT: search the web (so data it has read could be included in search queries).
 - Cancel jobs, and consume your Claude / ChatGPT plan quota.
 
-A token holder **cannot**: change the workspace root, register or change actions, change worker flags, tools,
-sandbox or bind address, or obtain the client secret or password from the server. `.private\` lies outside the
-workspace, so the MCP file tools (`workspace_*`) cannot reach it. Claude Code workers are kept away from it only by
-Claude Code's own tool restrictions (`--restricted --safe-mode`, tools fixed to `Read,Edit,Write` / `Read`, the
-workspace as `cwd`) and the fixed preamble — **not by an OS sandbox**: Claude Code runs as your Windows user, so if
-those restrictions were bypassed (a Claude Code bug, or an instruction that gets past them) it could read `.private\`
-like any other file your user can read. Codex workers are different: their sandbox can read outside the workspace by
+A token holder **cannot**: change the workspace root, register or change actions, pick another tool of an MCP
+server or change its command, cwd or environment, change worker flags, tools, sandbox or bind address, or obtain the
+client secret or password from the server. `.private\` lies outside the
+workspace, so the MCP file tools (`workspace_*`) cannot reach it. Claude Code CLI workers are kept away from it only by
+Claude Code CLI's own tool restrictions (`--restricted --safe-mode`, tools fixed to `Read,Edit,Write` / `Read`, the
+workspace as `cwd`) and the fixed preamble — **not by an OS sandbox**: Claude Code CLI runs as your Windows user, so if
+those restrictions were bypassed (a Claude Code CLI bug, or an instruction that gets past them) it could read `.private\`
+like any other file your user can read. Codex CLI workers are different: their sandbox can read outside the workspace by
 design, so with `-GptAutoStart` files such as those in `.private\` can also be read (see section 5).
 
 ## 4. Protections in place
@@ -66,21 +68,28 @@ design, so with `-GptAutoStart` files such as those in `.private\` can also be r
   junctions never followed; `.git`, `.env*`, `.ssh`, `.aws`, key files (`.pem`, `.key`, `.pfx`, `.p12`), credential
   files and the bridge's own folders hidden from the tools and from snapshots / diffs (changes to them during an edit
   job are still detected — see post-run checks).
-- **Claude Code:** `--restricted --safe-mode --strict-mcp-config`, tools fixed to `Read,Edit,Write` (edit) or `Read`
-  (research), no permission prompts, workspace as `cwd`, instruction passed on stdin behind a fixed preamble.
-- **Codex:** user config and rules ignored; `workspace-write` sandbox without network for edits; `read-only` sandbox
+- **Claude Code CLI** (`engine="claude"`): `--restricted --safe-mode --strict-mcp-config`, tools fixed to
+  `Read,Edit,Write` (edit) or `Read` (research), no permission prompts, workspace as `cwd`, instruction passed on
+  stdin behind a fixed preamble.
+- **Codex CLI** (`engine="gpt"`): user config and rules ignored; `workspace-write` sandbox without network for edits; `read-only` sandbox
   for research; approval required unless you choose `-GptAutoStart`.
 - **Actions:** only operator-registered entries; MCP sees name / description / inputs only; no shell; HTTP limited to
   `127.0.0.1` / `localhost` (redirects elsewhere refused); `.bat`/`.cmd` reject cmd.exe metacharacters in inputs; a
   `text` / input value that would turn a command-line argument into an option (it starts with `-` or `/`, e.g.
   `--pre=x.bat`) is refused unless the operator set `"allow_leading_dash": true` on that action.
+- **MCP actions:** one action is one fixed tool of one stdio server. The server's command line, cwd and environment
+  are fixed by the operator and may not contain placeholders; only string values inside the registered `arguments`
+  are substituted, and they travel as JSON-RPC data, not as command-line arguments. Each run starts a fresh server,
+  calls the tool once and closes it (stateless). Requests from the server to the client (`sampling`, `elicitation`,
+  `roots`) are refused, so a server cannot ask the bridge for model calls, user input or folder lists.
 - **Process control:** every worker and action runs in a Windows Job Object (killed with its children on cancel,
   timeout, output overflow or server exit); the worker executable's hash is re-checked before each launch.
-- **Environment variables:** Claude Code / Codex workers get only a minimal allow-list (system paths, profile
+- **Environment variables:** Claude Code CLI / Codex CLI workers get only a minimal allow-list (system paths, profile
   folders, the CLIs' config folders, …); `MCP_*` and secret-looking names are never passed. Registered actions
-  inherit your user environment **except** `MCP_*` and secret-looking names (any name containing `API_KEY`,
+  (including the `run-http` / `run-mcp` helpers and MCP servers) inherit your user environment **except** `MCP_*` and secret-looking names (any name containing `API_KEY`,
   `SECRET`, `TOKEN` or `PASSWORD`, e.g. `*_API_KEY` / `*_SECRET` / `*_TOKEN` / `*_PASSWORD`, case-insensitive);
-  variables you set explicitly in the action's `env` are passed as written.
+  variables you set explicitly in the action's `env` (MCP: `server.env`, given to the server only) are passed as
+  written.
 - **Post-run checks:** an edit job fails if its snapshot was modified, unexpected files appeared in its own job
   folder under `.jobs\`, anything under the excluded names (`.git`, `.claude`, `.codex`, `.venv`, `venv`,
   `node_modules`, `.env*`, key files, …) was added, changed or deleted (`excluded_paths_modified` — compared by name,
@@ -90,20 +99,20 @@ design, so with `-GptAutoStart` files such as those in `.private\` can also be r
 
 ## 5. Honest limits
 
-- **This is not an OS sandbox.** Claude Code's confinement to the workspace relies on Claude Code's own tool
+- **This is not an OS sandbox.** Claude Code CLI's confinement to the workspace relies on Claude Code CLI's own tool
   restrictions (`--restricted --safe-mode` and the fixed tool list) and on the post-run checks. The bridge detects
   some problems after the fact; it does not prevent them at the kernel level. Workers run as your Windows user with
   your permissions.
 - **Direct-edit mode does not detect writes outside the workspace folder.** The post-run checks compare the workspace
   (and the job's own folder) only. If a worker wrote to another folder your user can write to — your profile,
-  another project, a startup folder — the bridge would not notice; only the worker's own restrictions (Claude Code's
-  tool limits, Codex's `workspace-write` sandbox) stand in the way.
+  another project, a startup folder — the bridge would not notice; only the worker's own restrictions (Claude Code CLI's
+  tool limits, Codex CLI's `workspace-write` sandbox) stand in the way.
 - **The excluded-name check is detection, not prevention, and is metadata-based.** It compares names, sizes and
-  modification times, so a worker that can run commands (Codex) could hide a rewrite by restoring the timestamp. It
+  modification times, so a worker that can run commands (Codex CLI) could hide a rewrite by restoring the timestamp. It
   also cannot tell who made a change: another program touching those folders during the run (for example an editor's
   background `git fetch`, or a build tool writing into `node_modules`) fails the job too. The changes stay in place
   either way — check them with git.
-- **Codex can read outside the workspace.** Its `workspace-write` / `read-only` sandboxes restrict writes and network,
+- **Codex CLI can read outside the workspace.** Its `workspace-write` / `read-only` sandboxes restrict writes and network,
   not reads. With `-GptAutoStart`, a token holder can make GPT read other files your user can read (including
   credentials and the bridge's own `.private\` folder) and return them in the report. Leave `-GptAutoStart` off if
   that is not acceptable. `autostart.ps1 -Install` enables GPT only when you pass `-EnableGpt`, and auto-start only
@@ -115,6 +124,11 @@ design, so with `-GptAutoStart` files such as those in `.private\` can also be r
   eliminate, this risk.
 - **Registered actions run with your rights.** Whatever a registered command can do, a token holder can trigger. Do
   not register general-purpose interpreters or shells that take `{text}` as code.
+- **An MCP server is code you trust.** It runs with your rights outside any sandbox, and its tool does whatever it
+  was written to do with the arguments it receives; the bridge only fixes *which* tool is called. Its output goes
+  back to Gemini, so it is also a prompt-injection channel. Register only servers you trust, installed locally and
+  **pinned to a version**. Do not register `npx -y pkg@latest` (or similar auto-updating launchers): every run would
+  download and execute whatever the package registry serves at that moment.
 - **Funnel is public.** Availability is not protected (no rate limiting beyond the password lockout); anyone can
   reach the consent page.
 - **Gemini and the model providers see your data.** Instructions, file contents read by tools, reports and diffs are
@@ -126,8 +140,9 @@ design, so with `-GptAutoStart` files such as those in `.private\` can also be r
 1. Use a **dedicated workspace** containing only what the AI should touch — not your home folder or a folder with
    credentials. Keep it under git.
 2. Use a **strong, unique operator password** and keep the client secret in a password manager.
-3. Keep **`-GptAutoStart` off** unless you need it; approve Codex jobs with `job_admin.py`.
-4. Register **narrow actions** (fixed program, fixed options, explicit inputs); test with `action_admin.py test`.
+3. Keep **`-GptAutoStart` off** unless you need it; approve Codex CLI jobs with `job_admin.py`.
+4. Register **narrow actions** (fixed program, fixed options, explicit inputs; for MCP, an installed and
+   version-pinned server); test with `action_admin.py test`.
 5. Review **diffs** (`job_get(detail="full")`) before relying on edits; check `logs\public-server.log` from time to time.
 6. Keep Windows, Tailscale, Python packages and the CLIs **up to date**; re-run `-CheckConfig` after updates.
 7. Stop the server (or `autostart.ps1 -Uninstall`) when you will not use it for a long time.

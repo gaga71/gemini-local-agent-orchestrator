@@ -13,7 +13,7 @@
 | `public_server.py` | 公開（認証必須）モード。Flask + Authlib による OAuth 2.0 認可サーバーと Streamable HTTP MCP エンドポイント `/mcp`。waitress で `127.0.0.1:8766`（16 スレッド）に待ち受け。 |
 | `jobs.py` | ジョブ管理：キュー、並行枠、予約、ワーカー起動（Windows Job Object）、スナップショット、diff、レポート、resume / handoff。 |
 | `workspace.py` | 作業フォルダのルート検査と読み取り専用の `workspace_*` ツール、除外規則、スナップショット走査。 |
-| `actions.py` | `actions.json` のスキーマ・検証・プレースホルダ置換、`action_list` / `action_run` の定義、`run-http` 補助。 |
+| `actions.py` | `actions.json` のスキーマ・検証・プレースホルダ置換、`action_list` / `action_run` の定義、`run-http` / `run-mcp` 補助。 |
 | `action_admin.py` | アクションの登録・試運転・一覧・削除を行う運用者用 CLI。 |
 | `job_admin.py` | ローカル承認が必要なジョブを承認・却下する運用者用 CLI。 |
 | `setup-public.ps1` / `public_setup.py` | 対話式の初期設定。DPAPI で暗号化した設定 `.private\public-config.dpapi` を書き込む。 |
@@ -88,8 +88,8 @@ SSE なし）で、バッチリクエストは拒否します。ツールの結�
 | `MCP_JOBS_ENABLED=1` のみ | ダミープロジェクトのジョブ（検証用） | `read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`。すべてのジョブに `job_admin.py approve` が必要 |
 | `MCP_WORKSPACE_ROOT=<folder>` | **直接編集モード**（通常の利用） | 全 12 ツール：`read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`、`job_wait`、`workspace_list`、`workspace_read`、`workspace_search`、`action_list`、`action_run`、`model_list` |
 
-`MCP_GPT_ENABLED=1` で `engine` 引数が加わります。直接編集モードでは、Claude のジョブとアクションのジョブは自動で
-開始します。GPT のジョブが自動で開始するのは `MCP_GPT_AUTO_START=1` のときだけで、それ以外は最大 30 分間
+`MCP_GPT_ENABLED=1` で `engine` 引数が加わります。直接編集モードでは、Claude Code CLI のジョブ（`engine="claude"`）と
+アクションのジョブは自動で開始します。Codex CLI のジョブ（`engine="gpt"`）が自動で開始するのは `MCP_GPT_AUTO_START=1` のときだけで、それ以外は最大 30 分間
 `job_admin.py approve` を待ちます。
 
 ## 4. ジョブ
@@ -137,8 +137,8 @@ stateDiagram-v2
 | 作業フォルダ | `workspace_unavailable`、`workspace_unsafe`、`workspace_too_large`、`workspace_error` |
 | アクション | `action_invalid`、`action_mismatch`、`input_mismatch`、`input_unavailable`、`action_invalid_input`、`output_unavailable` |
 
-警告（ジョブの状態は変えず、ある場合だけ `job_get` に `warnings` を出す）：`model_mismatch` — Claude が報告した
-モデル（`modelUsage`）に指定のモデルが無い。一致とみなすのは、指定の ID そのものか、その後ろに `-YYYYMMDD` の日付や
+警告（ジョブの状態は変えず、ある場合だけ `job_get` に `warnings` を出す）：`model_mismatch` — Claude Code CLI が
+報告したモデル（`modelUsage`）に指定のモデルが無い。一致とみなすのは、指定の ID そのものか、その後ろに `-YYYYMMDD` の日付や
 `[1m]` のような `[変種]` が付いたものだけです（大文字小文字は区別しない）。
 
 起動時に見つかった未完了のジョブは `failed` / `gateway_restarted` になり、自動で再開されることはありません。
@@ -170,11 +170,25 @@ stateDiagram-v2
 | `effort` | `low` / `medium` / `high` / `xhigh` / `max` | 4.7 を参照。同じエンジンでの継続は親の値を引き継ぐ |
 | `continue_from` | 32 桁の 16 進ジョブ ID | — |
 | `timeout_min` | 1〜60 | 20（引き継がない） |
+| `wait_sec` | 整数 0〜45（直接編集モードのみ。`action_run` にもある） | 0 |
+
+**`wait_sec`** は、ジョブを登録した後、マネージャーのロックの外で、同じ呼び出しの中でそのジョブを待ちます（`job_wait`
+と同じ仕組みで、4 件の待機枠も共有）。応答は結果によって次のとおりです。
+
+| 状況 | 応答 |
+| --- | --- |
+| `wait_sec=0`、または投入が失敗した | 通常の投入の応答（変化なし） |
+| 承認待ち（自動開始なしの GPT）、または予約（未完了のジョブへの `continue_from` / `after`） | 投入の応答 + `waited_sec: 0` をすぐに返す |
+| 4 件の待機枠がすべて使用中 | `job_id`、`state`、`waited_sec: 0` とメッセージ（エラーではない） |
+| 時間内に終端状態になった | `job_get` の要約 + `waited_sec` |
+| `wait_sec` 経過後も pending / running | 現在の `state`、`waited_sec`、`job_wait` を使うよう促すメッセージを付けた投入の応答 |
+
+投入時（およびジョブの終了時）にはランナースレッドをすぐに起こすため、空いた枠は次のポーリングを待たずに使われます。
 
 その他のジョブ用ツール：
 
 - `job_wait(job_ids[1..5], timeout_sec 0..45、既定 30)` は、指定したジョブがすべて終端状態になるか時間切れになった
-  時点で、`done`、`waited_sec`、各ジョブの要約を返します。同時に待機できるのは 4 件までです。
+  時点で、`done`、`waited_sec`、各ジョブの要約を返します。同時に待機できるのは 4 件までです（`wait_sec` と共有）。
 - `job_get(job_id, detail="summary"|"full")`。**要約（既定）:** state、engine、mode、model、effort、継続情報、
   `scheduled_after`、`resumable`、4,000 文字に切り詰めたレポート、最大 100 件の変更ファイル、`diff_available`、
   `skipped_count`、`hint`。実行中の GPT ジョブは `progress`（イベント数、実行コマンド数、最新メッセージ）も返します。
@@ -201,7 +215,7 @@ stateDiagram-v2
 
 ### 4.6 ワーカー：起動引数と既定のモデル
 
-**Claude Code**（常にこの形）：
+**Claude Code CLI**（`engine="claude"`。常にこの形）：
 
 ```text
 claude --print --restricted --safe-mode --strict-mcp-config
@@ -237,7 +251,7 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
 両エンジン共通の起動の詳細：
 
 - **実行ファイルの探索順:** `MCP_CLAUDE_PATH` / `MCP_CODEX_PATH`（絶対パス）→ 既定のインストール先
-  （`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`、Codex はスタンドアロン版の
+  （`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`、Codex CLI はスタンドアロン版の
   `%CODEX_HOME%`/`%USERPROFILE%\.codex\packages\standalone\releases\<動作確認済みの版>\bin\codex.exe`）→ `PATH`。
 - **バージョン確認:** 起動時に `--version` を実行します。動作確認済みの版（`jobs.py` の `CLAUDE_EXPECTED_VERSION`、
   `CODEX_EXPECTED_VERSION`）と違っても**警告**を出すだけで、サーバーが起動を拒否するのは `--version` 自体が失敗した
@@ -288,7 +302,7 @@ __pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pyp
 読み直します（再起動不要）。不正な定義はその 1 件だけを飛ばします。
 
 ```json
-{"version": 1, "actions": {"<name>": { "type": "cli" | "http", ... }}}
+{"version": 1, "actions": {"<name>": { "type": "cli" | "http" | "mcp", ... }}}
 ```
 
 共通フィールド：
@@ -298,7 +312,7 @@ __pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pyp
 | 名前（キー） | `^[a-z][a-z0-9_]{0,31}$`、Windows のデバイス名は不可。最大 100 件、ファイルは 1 MB まで |
 | `description` | 必須、500 文字まで（Gemini に表示される） |
 | `input` | `required` / `optional` / `none`。既定は `{text}`/`{input}`/stdin を使うなら `required`、使わないなら `none` |
-| `output_ext` | `""` または `.ext`（小文字、1〜8 文字）。`{output}`（または HTTP の `response: "file"`）が必要 |
+| `output_ext` | `""` または `.ext`（小文字、1〜8 文字）。`{output}`（または HTTP / MCP の `response: "file"`。こちらは逆に `output_ext` が必須）が必要 |
 | `timeout_sec` | 10〜3600、既定 600 |
 
 `type: "cli"`：`argv`（リスト。先頭がプログラム、64 項目まで。`argv[0]` にプレースホルダは不可）、`cwd`（絶対パス、
@@ -308,7 +322,7 @@ __pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pyp
 始まらないのに置換後にそう始まるもの（例：`"{text}"` に `--pre=x.bat`。先頭の空白は無視し、PowerShell が `-` と同じに
 扱う U+2013〜U+2015 のダッシュも `-` とみなす）は、`allow_leading_dash` が `true` でない限り拒否します（`action_run` の時点で
 `invalid_input`、ジョブ開始時にも再確認）。運用者が自分でオプションの形に書いた要素（例：`--pattern={text}`）は
-対象外です。子プロセス（CLI、および後述の `run-http` の子プロセス）は、サーバーの環境変数から `MCP_*` と
+対象外です。子プロセス（CLI、および後述の `run-http` / `run-mcp` の子プロセス）は、サーバーの環境変数から `MCP_*` と
 `API_KEY`・`SECRET`・`TOKEN`・`PASSWORD` を含む名前（大文字小文字は区別しない）を除いたものを継承し、そこに `env` の
 項目を書いたとおりに加えます（秘密らしい名前でも `env` で明示したものは渡します）。
 
@@ -317,10 +331,43 @@ __pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pyp
 `body_text`、`response` は `file`/`text`。送信は子プロセス（`actions.py run-http`）が行うため、CLI アクションと同様
 に監視されます。
 
+`type: "mcp"` — **1 アクション = ローカルの stdio MCP サーバー 1 つの、決まった 1 ツール**：
+
+```json
+{"type": "mcp", "description": "...",
+ "server": {"argv": ["C:\\path\\to\\server.exe", "--stdio"], "cwd": "C:\\path\\to\\server", "env": {"K": "V"}},
+ "tool": "summarize", "arguments": {"text": "{text}", "max_words": 200},
+ "response": "text" | "file", "output_ext": ".png", "input": "required", "timeout_sec": 120}
+```
+
+- `server.argv`（64 項目まで）、`server.cwd`（絶対パス。既定は作業フォルダ）、`server.env` は**固定**で、
+  プレースホルダは使えません。`tool` は `[A-Za-z0-9_.-]{1,128}`。`arguments` は JSON オブジェクトで、置換するのは
+  その**文字列値だけ**です（キーや文字列以外の値は書いたまま）。
+- `response: "text"`（既定）はツールのテキスト（テキストが無ければ `structuredContent` を JSON にしたもの）と、
+  それ以外の要素の短い説明を返します。`response: "file"` は `output_ext` が必須で、最初のバイナリ要素（画像・音声・
+  blob リソース。base64 を復号）、無ければテキストを `{output}` に保存します。`isError: true` ならジョブは失敗し、
+  ファイルは作りません。
+- `build_invocation` は置換後の要求をジョブフォルダの `run.json`
+  （`{version, kind: "mcp", server: {argv, cwd, env}, tool, arguments, response, output, timeout_sec}`）に書き出し、
+  ほかのアクションと同じく `python -X utf8 actions.py run-mcp <run.json>` を起動します（Job Object・制限時間・
+  取り消し）。ランナーには上記の絞り込んだ環境変数を渡し、`server.env` はサーバーにだけ加えます（ランナー自身には
+  効かせない）。
+- `run-mcp`（標準ライブラリのみ）は**ステートレス**です：サーバーを起動（シェルなし・ウィンドウなし）→ `initialize`
+  （プロトコル `2025-06-18`、`capabilities: {}`）→ `notifications/initialized` → `tools/call` を 1 回 → stdin を
+  閉じて 3 秒待ち、終わらなければサーバーのプロセスツリーを終了。実行間で何も残りません。メッセージは改行区切りの
+  JSON-RPC（1 メッセージ 64 MB まで）で、サーバーの stderr は転送します（256 KB まで）。サーバーからの要求
+  （`sampling/*`、`elicitation/*`、`roots/*` など）にはエラー `-32601` を返し、`ping` だけ空の結果を返します。
+  JSON-RPC エラー、サーバーの早期終了、時間切れではジョブを失敗にし、理由を stderr に出します。
+- 登録は `action_admin.py add-mcp <name> --desc ... --tool <tool> [--arg K=V]... [--args-file PATH] [--cwd DIR]
+  [--env K=V]... [--response text|file] [--ext .png] -- <サーバーの exe> <引数...>`。サーバーはインストール済みで
+  バージョンを固定したものを使ってください。`npx -y pkg@latest` では、時間とともに別のプログラムをダウンロードして
+  実行することになります。
+
 プレースホルダは 1 回だけ置換されます（再展開なし）：`{input}` は `input_path` の絶対パス、`{text}`、`{output}` は
 出力先の絶対パス `<workspace>\outputs\<name>\<job_id><ext>`、`{workspace}`。URL 中の値はパーセントエンコードします。
-`action_list` が公開するのは名前・種類・説明・受け付ける入力・出力の拡張子・制限時間だけで、argv・URL・cwd・env は
-公開しません。ジョブのレポートには、終了コード、stdout の末尾 4,000 文字と stderr の末尾 2,000 文字、出力ファイル
+`action_list` が公開するのは名前・種類・説明・受け付ける入力・出力の拡張子・制限時間だけで、argv・URL・cwd・env、
+MCP サーバーやツール名は公開しません。`action_run(name, text?, input_path?, after?, wait_sec?)` の `wait_sec`
+（0〜45）は `job_submit` と同じ意味です（4.4）。ジョブのレポートには、終了コード、stdout の末尾 4,000 文字と stderr の末尾 2,000 文字、出力ファイル
 （相対パスとサイズ）が入ります。例：[actions.example.json](../../actions.example.json)。
 
 ## 7. 設定
@@ -364,9 +411,9 @@ __pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pyp
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 public_selftest.py     # OAuth、メタデータ、MCP、トークン永続化（インプロセス）
 .\.venv\Scripts\python.exe -X utf8 workspace_selftest.py  # ルート検査、除外規則、直接編集ジョブ
-.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # 偽の Claude CLI によるジョブ機構
+.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # 偽の Claude Code CLI によるジョブ機構（wait_sec を含む）
 .\.venv\Scripts\python.exe -X utf8 gpt_selftest.py        # 偽の Codex CLI による GPT ワーカー
-.\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json、action_admin、action_run
+.\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json、action_admin、action_run、run-mcp（偽の MCP サーバー）
 ```
 
 セルフテストは一時フォルダと偽の CLI を使い、本番と同じ `SubprocessLauncher`（Job Object、一時停止起動、stdin、

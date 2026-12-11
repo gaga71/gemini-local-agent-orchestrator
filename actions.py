@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-r"""運用者がローカルに登録したアクション (CLI ツール / ローカル HTTP サービス) の定義・検証と起動情報の組み立て。
+r"""運用者がローカルに登録したアクション (CLI ツール / ローカル HTTP サービス / ローカル MCP サーバーの 1 ツール) の
+定義・検証と起動情報の組み立て。
 
 定義ファイルは actions.json。登録・変更は action_admin.py (または手編集) だけで行い、MCP からは変更できない。
 
@@ -12,11 +13,18 @@ r"""運用者がローカルに登録したアクション (CLI ツール / ロ�
 * http : http://127.0.0.1 / http://localhost のサービスへ 1 回リクエストする。送信は子プロセス
          (python -X utf8 actions.py run-http <run.json>) が行うので、ジョブ側からは CLI と同じに扱える。
          response "file" なら応答本文を出力ファイルへ保存し、"text" なら標準出力へ出す。
+* mcp  : stdio の MCP サーバー (server.argv を shell なしで起動。cwd を省略すると作業フォルダ、env は cli と同じ
+         規則) の決まった 1 ツール (tool) を、arguments を引数にして 1 回呼ぶ。呼び出しは子プロセス
+         (python -X utf8 actions.py run-mcp <run.json>) が行う: initialize (クライアントの capabilities は {}) →
+         notifications/initialized → tools/call。サーバーからの要求 (sampling/*・elicitation/*・roots/* など) は
+         -32601 で断る (ping にだけ空の結果を返す)。response "text" ならツールの結果のテキストを標準出力へ出し、
+         "file" (output_ext 必須) なら結果 (最初の画像・音声などのバイナリ、無ければテキスト) を出力ファイルへ保存する。
+         server.argv・server.cwd・server.env にはプレースホルダを使えない (置換するのは arguments の文字列値だけ)。
 
 プレースホルダ {input} (入力ファイルの絶対パス) {text} {output} (出力ファイルの絶対パス) {workspace} は、
 argv (先頭の実行ファイルを除く)・env の値・cwd ({workspace} のみ)・URL のパス/クエリ (値は URL エンコード)・
-body の文字列値・body_text・ヘッダ値で置換する。置換は 1 回だけで、置換後の値の中の {...} は再展開しない。
-それ以外の波かっこ (JSON 文字列など) はそのまま残る。
+body の文字列値・body_text・ヘッダ値・mcp の arguments の文字列値 (キーは置換しない) で置換する。置換は 1 回だけで、
+置換後の値の中の {...} は再展開しない。それ以外の波かっこ (JSON 文字列など) はそのまま残る。
 
 cli の argv では、置換した値でオプションを作れないようにする: 定義の argv 要素 (先頭の実行ファイルを除く) が
 - や / で始まっていないのに、置換後に - や / (PowerShell が - と同じに扱う U+2013〜U+2015 のダッシュを含む。
@@ -29,9 +37,12 @@ MCP の action_list / action_run のツール定義もここに置く (実行は
 
 from __future__ import annotations
 
+import base64
+import binascii
 import http.client
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -51,7 +62,7 @@ ACTIONS_VERSION = 1
 ACTION_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 EXT_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
 INPUT_MODES: Tuple[str, ...] = ("required", "optional", "none")
-ACTION_TYPES: Tuple[str, ...] = ("cli", "http")
+ACTION_TYPES: Tuple[str, ...] = ("cli", "http", "mcp")
 HTTP_METHODS: Tuple[str, ...] = ("POST", "GET", "PUT")
 RESPONSE_MODES: Tuple[str, ...] = ("file", "text")
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
@@ -79,6 +90,16 @@ HTTP_FILE_LIMIT_BYTES = 1024 * 1024 * 1024
 HTTP_TEXT_LIMIT_BYTES = 1024 * 1024
 HTTP_ERROR_BODY_CHARS = 2000
 RUN_SPEC_MAX_BYTES = 16 * 1024 * 1024
+RUN_WAIT_MAX_SEC = 45            # action_run の wait_sec の上限 (jobs.WAIT_MAX_SEC と同じ値。jobs は import しない)
+
+MCP_PROTOCOL_VERSION = "2025-06-18"                       # initialize で提示する版 (tools/call は各版で共通)
+MCP_CLIENT_INFO = {"name": "local-action-runner", "version": "1"}
+MCP_TOOL_MAX_CHARS = 128
+MCP_MESSAGE_LIMIT_BYTES = 64 * 1024 * 1024                # サーバーからの 1 メッセージ (1 行) の上限
+MCP_TEXT_LIMIT_BYTES = HTTP_TEXT_LIMIT_BYTES              # response "text" で標準出力へ出す上限
+MCP_STDERR_LIMIT_BYTES = 256 * 1024                       # 転送するサーバーの stderr の上限
+MCP_SHUTDOWN_WAIT_SEC = 3                                 # stdin を閉じてからサーバーの終了を待つ秒数
+MCP_METHOD_NOT_FOUND = -32601
 
 JOB_ID_PATTERN = "^[0-9a-f]{32}$"
 
@@ -99,6 +120,12 @@ _CLI_KEYS = frozenset({"type", "description", "argv", "cwd", "input", "output_ex
                        "allow_leading_dash"})
 _HTTP_KEYS = frozenset({"type", "description", "method", "url", "body", "body_text", "headers", "response", "input",
                         "output_ext", "timeout_sec"})
+_MCP_KEYS = frozenset({"type", "description", "server", "tool", "arguments", "response", "input", "output_ext",
+                       "timeout_sec"})
+_MCP_SERVER_KEYS = frozenset({"argv", "cwd", "env"})
+_KEYS_BY_TYPE = {"cli": _CLI_KEYS, "http": _HTTP_KEYS, "mcp": _MCP_KEYS}
+# MCP のツール名 (仕様の推奨: 英数字・_ - . の 1〜128 文字)
+_MCP_TOOL_RE = re.compile(r"[A-Za-z0-9_.-]{1,%d}" % MCP_TOOL_MAX_CHARS)
 
 
 class ActionError(ValueError):
@@ -175,9 +202,11 @@ def _check_url_template(url: str) -> None:
 
 
 def template_strings(defn: Mapping[str, Any]) -> List[str]:
-    """プレースホルダを置換する文字列 (cwd を除く)。"""
+    """プレースホルダを置換する文字列 (cwd を除く)。mcp は arguments の文字列値だけ (キー・server は置換しない)。"""
     if defn.get("type") == "cli":
         return [*list(defn.get("argv") or [])[1:], *(defn.get("env") or {}).values()]
+    if defn.get("type") == "mcp":
+        return [s for s in _json_strings(defn.get("arguments") or {}) if isinstance(s, str)]
     strings: List[str] = [defn.get("url") or "", *(defn.get("headers") or {}).values()]
     if defn.get("body_text") is not None:
         strings.append(defn["body_text"])
@@ -206,7 +235,7 @@ def accepted_inputs(defn: Mapping[str, Any]) -> Tuple[bool, bool]:
 def produces_output(defn: Mapping[str, Any]) -> bool:
     """出力ファイルを作るか (= 実行時に output_abs が要るか)。"""
     return (bool(defn.get("output_ext")) or uses_placeholder(defn, "output")
-            or (defn.get("type") == "http" and defn.get("response") == "file"))
+            or (defn.get("type") in ("http", "mcp") and defn.get("response") == "file"))
 
 
 def _normalize_cli(defn: Mapping[str, Any]) -> Dict[str, Any]:
@@ -228,25 +257,84 @@ def _normalize_cli(defn: Mapping[str, Any]) -> Dict[str, Any]:
     stdin = defn.get("stdin", False)
     if not isinstance(stdin, bool):
         raise ActionError("stdin must be true or false")
-    env_in = defn.get("env")
-    env_in = {} if env_in is None else env_in
-    if not isinstance(env_in, dict):
-        raise ActionError("env must be an object of NAME: value strings")
-    if len(env_in) > MAX_ENV_ITEMS:
-        raise ActionError(f"env must have at most {MAX_ENV_ITEMS} entries")
-    env: Dict[str, str] = {}
-    for key, value in env_in.items():
-        if not isinstance(key, str) or not _ENV_NAME_RE.fullmatch(key):
-            raise ActionError(f"env name {key!r} is not valid (letters, digits and _; not starting with a digit)")
-        if key.upper().startswith("MCP_"):
-            raise ActionError("env must not set MCP_* variables")
-        if any(k.upper() == key.upper() for k in env):
-            raise ActionError(f"env name {key} appears twice")
-        env[key] = _text(value, f"env {key}", MAX_ARG_CHARS, empty_ok=True)
+    env = _normalize_env(defn.get("env"), "env")
     allow_leading_dash = defn.get("allow_leading_dash", False)
     if not isinstance(allow_leading_dash, bool):
         raise ActionError("allow_leading_dash must be true or false")
     return {"argv": items, "cwd": cwd, "stdin": stdin, "env": env, "allow_leading_dash": allow_leading_dash}
+
+
+def _normalize_env(env_in: Any, label: str) -> Dict[str, str]:
+    """定義の env (NAME: 値の文字列)。MCP_* は設定できず、同じ名前 (大文字小文字を区別しない) の重複も不可。"""
+    env_in = {} if env_in is None else env_in
+    if not isinstance(env_in, dict):
+        raise ActionError(f"{label} must be an object of NAME: value strings")
+    if len(env_in) > MAX_ENV_ITEMS:
+        raise ActionError(f"{label} must have at most {MAX_ENV_ITEMS} entries")
+    env: Dict[str, str] = {}
+    for key, value in env_in.items():
+        if not isinstance(key, str) or not _ENV_NAME_RE.fullmatch(key):
+            raise ActionError(f"{label} name {key!r} is not valid (letters, digits and _; not starting with a digit)")
+        if key.upper().startswith("MCP_"):
+            raise ActionError(f"{label} must not set MCP_* variables")
+        if any(k.upper() == key.upper() for k in env):
+            raise ActionError(f"{label} name {key} appears twice")
+        env[key] = _text(value, f"{label} {key}", MAX_ARG_CHARS, empty_ok=True)
+    return env
+
+
+def _plain_json(value: Any, label: str) -> Any:
+    """JSON として素直に書ける値 (NaN / Infinity なし・有効な Unicode・MAX_BODY_CHARS 文字以内) の複製。"""
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        encoded.encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        raise ActionError(f"{label} must be plain JSON (no NaN / Infinity, valid Unicode text)") from None
+    if len(encoded) > MAX_BODY_CHARS:
+        raise ActionError(f"{label} must be at most {MAX_BODY_CHARS} characters as JSON")
+    return json.loads(encoded)   # 呼び出し側の値と共有しない複製
+
+
+def _normalize_mcp(defn: Mapping[str, Any]) -> Dict[str, Any]:
+    """mcp の server / tool / arguments。server (argv・cwd・env) は固定で、プレースホルダを使えない。"""
+    server = defn.get("server")
+    if not isinstance(server, dict):
+        raise ActionError('server must be an object such as {"argv": ["C:\\\\path\\\\to\\\\server.exe"]}')
+    unknown = sorted(str(k) for k in server if k not in _MCP_SERVER_KEYS)
+    if unknown:
+        raise ActionError(f"unknown key(s) in server: {', '.join(unknown)} (use argv, cwd, env)")
+    argv = server.get("argv")
+    if not isinstance(argv, list) or not argv:
+        raise ActionError("server.argv must be a non-empty list of strings (the server program first)")
+    if len(argv) > MAX_ARGV_ITEMS:
+        raise ActionError(f"server.argv must have at most {MAX_ARGV_ITEMS} items")
+    items = [_text(arg, f"server.argv[{i}]", MAX_ARG_CHARS, empty_ok=i > 0, controls_ok=i > 0)
+             for i, arg in enumerate(argv)]
+    if any(has_placeholder(arg) for arg in items):
+        raise ActionError("server.argv must be fixed; placeholders are not allowed there (only the string values "
+                          "in arguments are substituted)")
+    cwd = server.get("cwd")
+    cwd = _text("" if cwd is None else cwd, "server.cwd", MAX_PATH_CHARS, empty_ok=True)
+    if cwd:
+        if has_placeholder(cwd):
+            raise ActionError("server.cwd must be fixed; placeholders are not allowed there (omit it to use the "
+                              "workspace)")
+        if not Path(cwd).is_absolute():
+            raise ActionError("server.cwd must be an absolute path such as C:\\path\\to\\server (or be omitted to "
+                              "use the workspace)")
+    env = _normalize_env(server.get("env"), "server.env")
+    if any(has_placeholder(value) for value in env.values()):
+        raise ActionError("server.env values must be fixed; placeholders are not allowed there (only the string "
+                          "values in arguments are substituted)")
+    tool = defn.get("tool")
+    if not isinstance(tool, str) or not _MCP_TOOL_RE.fullmatch(tool):
+        raise ActionError(f"tool must be the MCP tool name (1-{MCP_TOOL_MAX_CHARS} letters, digits, '_', '-' or '.')")
+    arguments = defn.get("arguments")
+    arguments = {} if arguments is None else arguments
+    if not isinstance(arguments, dict):
+        raise ActionError("arguments must be a JSON object (the tool's arguments)")
+    return {"server": {"argv": items, "cwd": cwd, "env": env}, "tool": tool,
+            "arguments": _plain_json(arguments, "arguments")}
 
 
 def _normalize_http(defn: Mapping[str, Any]) -> Dict[str, Any]:
@@ -310,19 +398,22 @@ def _normalize(name: Any, defn: Any) -> Dict[str, Any]:
         raise ActionError("the definition must be a JSON object")
     kind = defn.get("type")
     if kind not in ACTION_TYPES:
-        raise ActionError("type must be 'cli' or 'http'")
-    unknown = sorted(str(k) for k in defn if k not in (_CLI_KEYS if kind == "cli" else _HTTP_KEYS))
+        raise ActionError("type must be 'cli', 'http' or 'mcp'")
+    unknown = sorted(str(k) for k in defn if k not in _KEYS_BY_TYPE[kind])
     if unknown:
         raise ActionError(f"unknown key(s) for a {kind} action: {', '.join(unknown)}")
     out: Dict[str, Any] = {"type": kind,
                            "description": _text(defn.get("description"), "description", DESCRIPTION_MAX_CHARS)}
-    out.update(_normalize_cli(defn) if kind == "cli" else _normalize_http(defn))
+    out.update(_normalize_cli(defn) if kind == "cli" else _normalize_http(defn) if kind == "http"
+               else _normalize_mcp(defn))
     ext = _ext(defn.get("output_ext", ""))
-    if kind == "http":
+    if kind in ("http", "mcp"):
         response = defn.get("response")
         response = ("file" if ext else "text") if response is None else response
         if response not in RESPONSE_MODES:
             raise ActionError("response must be 'file' or 'text'")
+        if kind == "mcp" and response == "file" and not ext:
+            raise ActionError("response 'file' needs output_ext (the extension of the saved file, such as '.txt')")
         out["response"] = response
 
     takes_text, takes_input = accepted_inputs(out)   # out にはまだ input が無いので定義の参照だけで決まる
@@ -331,7 +422,8 @@ def _normalize(name: Any, defn: Any) -> Dict[str, Any]:
     mode = ("required" if takes_any else "none") if mode is None else mode
     if mode not in INPUT_MODES:
         raise ActionError("input must be 'required', 'optional' or 'none'")
-    where = "argv or env" if kind == "cli" else "url, headers, body or body_text"
+    where = {"cli": "argv or env", "http": "url, headers, body or body_text",
+             "mcp": "the string values of arguments"}[kind]
     if mode != "none" and not takes_any:
         raise ActionError(f"input is '{mode}' but nothing receives it: use {{input}} or {{text}} in {where}"
                           + (", or stdin: true" if kind == "cli" else ""))
@@ -339,7 +431,8 @@ def _normalize(name: Any, defn: Any) -> Dict[str, Any]:
         raise ActionError("input is 'none' but {input} / {text}" + (" / stdin" if kind == "cli" else "")
                           + " is used")
     out["input"] = mode
-    if ext and not (kind == "http" and out["response"] == "file") and not uses_placeholder(out, "output"):
+    file_response = kind in ("http", "mcp") and out["response"] == "file"
+    if ext and not file_response and not uses_placeholder(out, "output"):
         raise ActionError(f"output_ext is set but {{output}} is not used in {where}")
     out["output_ext"] = ext
     out["timeout_sec"] = _timeout(defn.get("timeout_sec", DEFAULT_TIMEOUT_SEC))
@@ -573,6 +666,9 @@ def build_invocation(defn: Mapping[str, Any], *, text: Optional[str] = "", input
         env = _child_env(os.environ, {k: _substitute(v, values) for k, v in (defn.get("env") or {}).items()})
         return argv, cwd, env, (stdin_text if defn.get("stdin") else b"")
 
+    if defn["type"] == "mcp":
+        return _build_mcp_invocation(defn, values, workspace, run_json_path)
+
     # http
     if run_json_path is None:
         raise ActionError("run_json_path is required for http actions")
@@ -611,6 +707,37 @@ def build_invocation(defn: Mapping[str, Any], *, text: Optional[str] = "", input
     return argv, cwd, _child_env(os.environ, {}), b""
 
 
+def _build_mcp_invocation(defn: Mapping[str, Any], values: Mapping[str, str], workspace: Optional[Path],
+                          run_json_path: Optional[Path]) -> Tuple[List[str], Path, Dict[str, str], bytes]:
+    """mcp: arguments の文字列値だけを置換した呼び出しを run_json_path へ書き出し、それを実行する子プロセス
+    (run-mcp) の argv を返す。子プロセス (と、それが起動するサーバー) の env は cli と同じ規則 (_child_env) で、
+    定義の server.env はサーバーにだけ上書きする (run-mcp の Python 自身には効かせない)。"""
+    if run_json_path is None:
+        raise ActionError("run_json_path is required for mcp actions")
+    run_json = Path(os.path.abspath(run_json_path))
+    server = defn["server"]
+    if server.get("cwd"):
+        server_cwd = Path(server["cwd"])
+    elif workspace is not None:
+        server_cwd = Path(workspace)
+    else:
+        raise ActionError("the MCP server has no cwd and no workspace was given")
+    if not server_cwd.is_absolute():
+        raise ActionError("the MCP server's cwd is not an absolute path")
+    response = defn.get("response", "text")
+    request = {
+        "version": 1, "kind": "mcp",
+        "server": {"argv": list(server["argv"]), "cwd": str(server_cwd), "env": dict(server.get("env") or {})},
+        "tool": defn["tool"], "arguments": _substitute_json(defn.get("arguments") or {}, values),
+        "response": response, "output": values["output"] if response == "file" else None,
+        "timeout_sec": defn["timeout_sec"],
+    }
+    _write_json_atomic(run_json, request)
+    argv = [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "run-mcp", str(run_json)]
+    cwd = Path(workspace) if workspace is not None else BASE_DIR
+    return argv, cwd, _child_env(os.environ, {}), b""
+
+
 # ---------------------------------------------------------------------------
 # MCP 向けの一覧
 # ---------------------------------------------------------------------------
@@ -645,8 +772,9 @@ ACTION_TOOLS: List[Dict[str, Any]] = [
         "name": "action_list",
         "title": "List local actions",
         "description": (
-            "List the actions the operator registered on the bridge host: local command-line tools or local HTTP "
-            "services (for example running tests, converting files, or calling a local API). For each action: "
+            "List the actions the operator registered on the bridge host: local command-line tools, local HTTP "
+            "services or a fixed tool of a local MCP server (for example running tests, converting files, or calling "
+            "a local API). For each action: "
             "name, description, whether it accepts text and/or an input file (input_path), whether input is "
             "required, whether it produces a file and its extension, and its time limit. Run one with action_run."
         ),
@@ -663,7 +791,8 @@ ACTION_TOOLS: List[Dict[str, Any]] = [
             "path of the file it produced. text: text passed to the action. input_path: a file in the workspace "
             "(relative to the workspace root), for example a file produced by an earlier job. Which of them an "
             "action accepts or requires is shown by action_list. after: job_id of an earlier job; this action "
-            "starts only after that job has finished (use it to chain steps)."
+            "starts only after that job has finished (use it to chain steps). wait_sec: wait for the action in "
+            f"the same call (0-{RUN_WAIT_MAX_SEC} s) and get its result directly if it finishes in time."
         ),
         "inputSchema": {
             "type": "object",
@@ -676,6 +805,16 @@ ACTION_TOOLS: List[Dict[str, Any]] = [
                                "description": "Input file path relative to the workspace root."},
                 "after": {"type": "string", "pattern": JOB_ID_PATTERN,
                           "description": "job_id of a job that must finish before this action starts."},
+                "wait_sec": {
+                    "type": "integer", "minimum": 0, "maximum": RUN_WAIT_MAX_SEC, "default": 0,
+                    "description": (
+                        f"Seconds to wait for the action to finish before replying (0-{RUN_WAIT_MAX_SEC}; default 0 = "
+                        "reply at once). If it finishes in time, the reply is its job_get summary (output text, "
+                        "exit_code, produced file) plus waited_sec; otherwise job_id, the current state and "
+                        "waited_sec (then call job_wait). With after (a scheduled run), or while too many waits are "
+                        "already in progress, it replies at once."
+                    ),
+                },
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -706,9 +845,13 @@ class _LocalRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_STDERR_LOCK = threading.Lock()   # run-mcp ではサーバーの stderr の転送スレッドと書き込みが重なるため
+
+
 def _err(message: str) -> None:
-    sys.stderr.write(message.rstrip("\n") + "\n")
-    sys.stderr.flush()
+    with _STDERR_LOCK:
+        sys.stderr.write(message.rstrip("\n") + "\n")
+        sys.stderr.flush()
 
 
 def _short(text: str, limit: int = 200) -> str:
@@ -818,6 +961,378 @@ def run_http(run_json: Path) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# run-mcp (子プロセスとして実行される)
+# ---------------------------------------------------------------------------
+
+_CREATE_NO_WINDOW = 0x08000000
+
+
+class _McpFailure(Exception):
+    pass
+
+
+def _load_mcp_spec(path: Path) -> Dict[str, Any]:
+    with open(path, "rb") as f:
+        data = f.read(RUN_SPEC_MAX_BYTES + 1)
+    if len(data) > RUN_SPEC_MAX_BYTES:
+        raise ActionError("the request file is too large")
+    spec = json.loads(data.decode("utf-8"))
+    if not isinstance(spec, dict) or spec.get("version") != 1 or spec.get("kind") != "mcp":
+        raise ActionError("unsupported request file")
+    server = spec.get("server")
+    if not isinstance(server, dict):
+        raise ActionError("server is missing")
+    argv = server.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) or not argv[0]:
+        raise ActionError("server.argv must be a non-empty list of strings")
+    if not isinstance(server.get("cwd"), str) or not Path(server["cwd"]).is_absolute():
+        raise ActionError("server.cwd must be an absolute path")
+    env = server.get("env")
+    if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+        raise ActionError("server.env must be an object of strings")
+    if not isinstance(spec.get("tool"), str) or not _MCP_TOOL_RE.fullmatch(spec["tool"]):
+        raise ActionError("tool is not a valid MCP tool name")
+    if not isinstance(spec.get("arguments"), dict):
+        raise ActionError("arguments must be an object")
+    if spec.get("response") not in RESPONSE_MODES:
+        raise ActionError("response must be 'file' or 'text'")
+    if spec["response"] == "file" and not (isinstance(spec.get("output"), str) and Path(spec["output"]).is_absolute()):
+        raise ActionError("an absolute output path is required for response 'file'")
+    _timeout(spec.get("timeout_sec"))
+    return spec
+
+
+class _McpSession:
+    """stdio で動く MCP サーバー 1 つとの接続 (改行区切りの JSON-RPC 2.0)。サーバーの stdout は読み取りスレッドが
+    1 行ずつ解釈してキューへ入れ、stderr は MCP_STDERR_LIMIT_BYTES まで自分の stderr へ転送する。
+    deadline (time.monotonic の値) を過ぎたらサーバーを子孫ごと止める。"""
+
+    def __init__(self, argv: List[str], cwd: str, env: Mapping[str, str], deadline: float) -> None:
+        self.deadline = deadline
+        self.messages: "queue.Queue[Any]" = queue.Queue()
+        self.timed_out = threading.Event()
+        self._junk_lines = 0
+        self._threads: List[threading.Thread] = []
+        self._watchdog: Optional[threading.Timer] = None
+        self.proc = subprocess.Popen(
+            argv, cwd=cwd, env=dict(env), shell=False,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=_CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        try:
+            self._threads = [threading.Thread(target=self._read_stdout, name="mcp-stdout", daemon=True),
+                             threading.Thread(target=self._forward_stderr, name="mcp-stderr", daemon=True)]
+            for thread in self._threads:
+                thread.start()
+            self._watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), self._on_timeout)
+            self._watchdog.daemon = True
+            self._watchdog.start()
+        except BaseException:
+            self._kill()
+            raise
+
+    # --- 読み取り (別スレッド) ---------------------------------------------------
+
+    def _read_stdout(self) -> None:
+        pipe = self.proc.stdout
+        try:
+            while True:
+                line = pipe.readline(MCP_MESSAGE_LIMIT_BYTES + 1)
+                if not line:
+                    break
+                if len(line) > MCP_MESSAGE_LIMIT_BYTES and not line.endswith(b"\n"):
+                    self.messages.put(_McpFailure("the MCP server sent a message larger than "
+                                                  f"{MCP_MESSAGE_LIMIT_BYTES // (1024 * 1024)} MB"))
+                    return
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    message = json.loads(text.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    self._junk_lines += 1
+                    if self._junk_lines <= 5:   # 仕様では stdout には JSON-RPC だけを書く。数行だけ報告して読み飛ばす
+                        _err("ignored a line on the MCP server's stdout that is not JSON-RPC: "
+                             + json.dumps(_short(text.decode("utf-8", "replace"), 200)))
+                    continue
+                for item in (message if isinstance(message, list) else [message]):   # 旧版のバッチも受ける
+                    self.messages.put(item)
+        except (OSError, ValueError):
+            pass
+        self.messages.put(None)   # サーバーの stdout が閉じた
+
+    def _forward_stderr(self) -> None:
+        pipe = self.proc.stderr
+        room = MCP_STDERR_LIMIT_BYTES
+        try:
+            while True:
+                chunk = pipe.read1(65536)
+                if not chunk:
+                    break
+                if room <= 0:
+                    continue   # 上限を超えた分は読み捨てる (サーバーが書き込みで止まらないように読み続ける)
+                part = chunk[:room]
+                room -= len(part)
+                with _STDERR_LOCK:
+                    sys.stderr.flush()
+                    target = getattr(sys.stderr, "buffer", None)
+                    if target is not None:
+                        target.write(part)
+                        target.flush()
+                    else:
+                        sys.stderr.write(part.decode("utf-8", "replace"))
+                        sys.stderr.flush()
+                if room <= 0:
+                    _err(f"(the MCP server's stderr was cut at {MCP_STDERR_LIMIT_BYTES // 1024} KB)")
+        except (OSError, ValueError):
+            pass
+
+    # --- 送受信 (メインスレッド) -----------------------------------------------------
+
+    def _stopped(self, what: str) -> str:
+        if self.timed_out.is_set():
+            return f"{what}: the time limit was reached"
+        with suppress(subprocess.TimeoutExpired):
+            self.proc.wait(timeout=1)
+        code = self.proc.poll()
+        return what + (f" (the server exited with code {code})" if code is not None else "")
+
+    def send(self, message: Mapping[str, Any]) -> None:
+        data = json.dumps(message, ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n"
+        what = message.get("method") or "a reply"
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            raise _McpFailure(self._stopped(f"could not send {what} to the MCP server")) from None
+
+    def request(self, req_id: int, method: str, params: Mapping[str, Any]) -> Dict[str, Any]:
+        """要求を送り、同じ id の応答の result を返す。待つ間に届いたサーバーからの要求・通知は _answer_server で扱う。"""
+        self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        while True:
+            if self.timed_out.is_set() or time.monotonic() >= self.deadline:
+                raise _McpFailure(f"no reply to {method}: the time limit was reached")
+            try:
+                message = self.messages.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if message is None:
+                self.messages.put(None)
+                raise _McpFailure(self._stopped(f"the MCP server closed its output before replying to {method}"))
+            if isinstance(message, _McpFailure):
+                raise message
+            if not isinstance(message, dict):
+                continue
+            if "method" in message:
+                self._answer_server(message)
+                continue
+            reply_id = message.get("id")
+            if isinstance(reply_id, bool) or reply_id != req_id:
+                continue   # 別の id の応答は読み捨てる
+            error = message.get("error")
+            if error is not None:
+                code = error.get("code") if isinstance(error, dict) else None
+                text = error.get("message") if isinstance(error, dict) else error
+                raise _McpFailure(f"{method} failed: JSON-RPC error {code}: {_short(str(text), 500)}")
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise _McpFailure(f"the MCP server's reply to {method} has no result object")
+            return result
+
+    def _answer_server(self, message: Mapping[str, Any]) -> None:
+        """サーバーからの通知 (id なし) は無視する。要求は ping にだけ空の結果を返し、それ以外 (sampling/*・
+        elicitation/*・roots/* など。このクライアントはどれも提供しない) は Method not found で断る。"""
+        if message.get("id") is None:
+            return
+        method = message.get("method")
+        if method == "ping":
+            self.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+            return
+        _err("refused a request from the MCP server: " + json.dumps(_short(str(method), 100)))
+        self.send({"jsonrpc": "2.0", "id": message["id"],
+                   "error": {"code": MCP_METHOD_NOT_FOUND, "message": "Method not found"}})
+
+    # --- 終了 -------------------------------------------------------------------
+
+    def _on_timeout(self) -> None:
+        self.timed_out.set()
+        self._kill()
+
+    def _kill(self) -> None:
+        """サーバーを子孫ごと止める (Windows は taskkill /T)。"""
+        if self.proc.poll() is None and sys.platform == "win32":
+            taskkill = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "taskkill.exe")
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run([taskkill, "/F", "/T", "/PID", str(self.proc.pid)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                               creationflags=_CREATE_NO_WINDOW)
+        with suppress(OSError):
+            self.proc.kill()
+
+    def close(self) -> None:
+        """stdin を閉じてサーバーの終了を MCP_SHUTDOWN_WAIT_SEC 秒待ち、終わらなければ止める。"""
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+        with suppress(OSError, ValueError):
+            self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=MCP_SHUTDOWN_WAIT_SEC)
+        except subprocess.TimeoutExpired:
+            self._kill()
+            with suppress(subprocess.TimeoutExpired):
+                self.proc.wait(timeout=10)
+        # パイプを握ったままの孫がいると読み取りが終わらないので、待つのは少しだけ (どちらも daemon スレッド)
+        for thread in self._threads:
+            thread.join(timeout=5)
+
+
+def _decode_b64(value: Any) -> Optional[bytes]:
+    if not isinstance(value, str):
+        return None
+    try:
+        return base64.b64decode("".join(value.split()), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _tool_content(result: Mapping[str, Any]) -> Tuple[List[str], List[Tuple[bytes, str]], List[str]]:
+    """tools/call の結果の content を (テキスト, バイナリ (中身, 種類), それ以外の要素の説明) に分ける。"""
+    texts: List[str] = []
+    blobs: List[Tuple[bytes, str]] = []
+    notes: List[str] = []
+    content = result.get("content")
+    for item in content if isinstance(content, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "text" and isinstance(item.get("text"), str):
+            texts.append(item["text"])
+        elif kind in ("image", "audio"):
+            data = _decode_b64(item.get("data"))
+            mime = _short(str(item.get("mimeType") or kind), 100)
+            if data is None:
+                notes.append(f"[{kind} content without valid base64 data]")
+            else:
+                blobs.append((data, mime))
+                notes.append(f"[{kind} content: {mime}, {len(data)} bytes]")
+        elif kind == "resource" and isinstance(item.get("resource"), dict):
+            resource = item["resource"]
+            uri = _short(str(resource.get("uri") or ""), 200)
+            if isinstance(resource.get("text"), str):
+                texts.append(resource["text"])
+                continue
+            data = _decode_b64(resource.get("blob"))
+            mime = _short(str(resource.get("mimeType") or "application/octet-stream"), 100)
+            if data is None:
+                notes.append(f"[resource {uri} without contents]")
+            else:
+                blobs.append((data, mime))
+                notes.append(f"[resource {uri}: {mime}, {len(data)} bytes]")
+        elif kind == "resource_link":
+            notes.append(f"[resource link: {_short(str(item.get('uri') or ''), 200)}]")
+        else:
+            notes.append(f"[{_short(str(kind), 40)} content omitted]")
+    return texts, blobs, notes
+
+
+def _write_stdout(text: str) -> None:
+    """標準出力へ UTF-8 で書く (MCP_TEXT_LIMIT_BYTES まで。文字の途中では切らない)。"""
+    data = text.encode("utf-8", "replace")
+    if len(data) > MCP_TEXT_LIMIT_BYTES:
+        data = data[:MCP_TEXT_LIMIT_BYTES].decode("utf-8", "ignore").encode("utf-8")
+        _err(f"(the tool's text was truncated to {MCP_TEXT_LIMIT_BYTES // 1024} KB)")
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def _save_bytes(out: Path, data: bytes) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".part")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, out)
+    finally:
+        with suppress(OSError):
+            os.unlink(tmp)
+
+
+def _emit_tool_result(spec: Mapping[str, Any], result: Mapping[str, Any], started: float) -> int:
+    """tools/call の結果を出す。response "text": テキスト (無ければ structuredContent の JSON) と、それ以外の要素の
+    説明を標準出力へ。"file": 最初のバイナリ (画像・音声・blob)、無ければテキストを出力ファイルへ保存する。
+    isError のときはファイルを作らず、テキストを標準出力へ出して 1 を返す。"""
+    texts, blobs, notes = _tool_content(result)
+    text = "\n".join(texts)
+    structured = result.get("structuredContent")
+    if not texts and structured is not None:
+        text = json.dumps(structured, ensure_ascii=False, indent=2)
+    tool = spec["tool"]
+    is_error = result.get("isError") is True
+    if spec["response"] == "text" or is_error:
+        shown = "\n".join(part for part in (text, *notes) if part)
+        if shown:
+            _write_stdout(shown if shown.endswith("\n") else shown + "\n")
+        if is_error:
+            _err(f"MCP tool {tool} reported an error (isError)")
+            return 1
+        return 0
+    if blobs:
+        data, kind = blobs[0]
+        if len(blobs) > 1:
+            notes.append(f"(saved the first of {len(blobs)} binary items)")
+    else:
+        data, kind = text.encode("utf-8", "replace"), "text"
+    if not data:
+        if notes:
+            _write_stdout("\n".join(notes) + "\n")
+        _err(f"MCP tool {tool} returned nothing to save")
+        return 1
+    out = Path(spec["output"])
+    try:
+        _save_bytes(out, data)
+    except OSError as exc:
+        _err(f"could not save the result to {out.name}: {type(exc).__name__}: {exc}")
+        return 1
+    lines = [f"MCP tool {tool}: saved {len(data)} bytes ({kind}) to {out.name} "
+             f"in {time.monotonic() - started:.1f}s"]
+    if blobs and text:
+        lines.append(text)
+    lines.extend(notes)
+    _write_stdout("\n".join(lines) + "\n")
+    return 0
+
+
+def run_mcp(run_json: Path) -> int:
+    """run.json の MCP サーバーを起動し、initialize (capabilities {}) → notifications/initialized → tools/call を
+    1 回だけ行う。成功 0、失敗 1 (理由は stderr)。最後にサーバーを必ず閉じる。"""
+    try:
+        spec = _load_mcp_spec(Path(run_json))
+    except (OSError, ValueError) as exc:   # ActionError / JSON の誤りを含む
+        _err(f"run-mcp: the request file could not be used: {exc}")
+        return 1
+    started = time.monotonic()
+    server = spec["server"]
+    program = Path(server["argv"][0]).name
+    try:
+        # サーバーの env: 自分の env (ブリッジが秘密を除いたもの) に定義の server.env を上書き (cli と同じ規則)
+        session = _McpSession(server["argv"], server["cwd"], _child_env(os.environ, server["env"]),
+                              started + spec["timeout_sec"])
+    except (OSError, ValueError) as exc:
+        _err(f"could not start the MCP server {program}: {type(exc).__name__}: {exc}")
+        return 1
+    try:
+        session.request(1, "initialize", {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
+                                          "clientInfo": dict(MCP_CLIENT_INFO)})
+        session.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        result = session.request(2, "tools/call", {"name": spec["tool"], "arguments": spec["arguments"]})
+        return _emit_tool_result(spec, result, started)
+    except _McpFailure as exc:
+        _err(f"MCP tool {spec['tool']} ({program}): {exc}")
+        return 1
+    finally:
+        session.close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -825,7 +1340,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) == 2 and args[0] == "run-http":
         return run_http(Path(args[1]))
-    _err("usage: python -X utf8 actions.py run-http <run.json>")
+    if len(args) == 2 and args[0] == "run-mcp":
+        return run_mcp(Path(args[1]))
+    _err("usage: python -X utf8 actions.py run-http <run.json>\n"
+         "       python -X utf8 actions.py run-mcp <run.json>")
     return 2
 
 

@@ -16,7 +16,7 @@ Tailscale Funnel  https://<host>.<tailnet>.ts.net
   ▼
 public_server.py  127.0.0.1:8766（OAuth サーバー + MCP エンドポイント /mcp）
   ▼
-ジョブ: Claude Code / Codex CLI / 登録済みアクション  →  作業フォルダ 1 つ（例：C:\workspace）
+ジョブ: Claude Code CLI / Codex CLI / 登録済みアクション  →  作業フォルダ 1 つ（例：C:\workspace）
 ```
 
 セットアップで行うのは 5 つです：Python の仮想環境、Funnel の URL、暗号化された設定（パスワード＋クライアント
@@ -71,14 +71,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-public.ps1 -Base
 # チェックのみ（秘密情報は表示されません）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -CheckConfig
 
-# 起動：Claude Code のみ
+# 起動：Claude Code CLI のみ
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace"
 
-# 起動：Claude Code + Codex（Codex のジョブはローカルでの承認待ち）
+# 起動：Claude Code CLI + Codex CLI（Codex CLI のジョブはローカルでの承認待ち）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt
 ```
 
-`-EnableGpt` を付けた場合、Codex のジョブは最大 30 分間、ローカルでの承認を待ちます。
+`-EnableGpt` を付けた場合、Codex CLI のジョブ（`engine="gpt"`）は最大 30 分間、ローカルでの承認を待ちます。
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 job_admin.py list
@@ -89,7 +89,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -Work
 #### 任意・非推奨：`-GptAutoStart`
 
 > [!WARNING]
-> `-GptAutoStart`（`-EnableGpt` が必須）を付けると、Codex のジョブがローカルでの承認**なしで**開始します。Codex の
+> `-GptAutoStart`（`-EnableGpt` が必須）を付けると、Codex CLI のジョブがローカルでの承認**なしで**開始します。Codex CLI の
 > サンドボックスは**作業フォルダ外のファイルも読める**ため、トークンを持つ者が、あなたの Windows ユーザーが読める
 > 他のファイル（認証情報や、ブリッジ自身の `.private\` フォルダを含む）を GPT に読ませ、レポートで返させることが
 > できるようになります。先に [SECURITY.md](SECURITY.md) を読み、そのリスクを受け入れられる場合だけ追加してください。
@@ -126,6 +126,8 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
 | 「並行して、リトライ処理の最新のベストプラクティスを GPT に出典付きで調べさせて」 | `job_submit(engine="gpt", mode="research")` |
 | 「さっきのジョブの続きで、テストも追加して」 | `job_submit(continue_from=<job_id>)`（同じセッションを再開） |
 | 「その編集が終わったら `app.py` の行数を数えて」 | `action_run(name="count_lines", input_path="app.py", after=<job_id>)` |
+| 「`app.py` の行数をすぐ教えて」 | `action_run(name="count_lines", input_path="app.py", wait_sec=30)` |
+| 「`utils.py` が何をしているか Claude にさっと聞いて」 | `job_submit(mode="research", wait_sec=45)` |
 | 「この名前変更は軽いモデル・low effort でいいよ」 | `job_submit(model=..., effort="low")` |
 | 「この大きなリファクタリングには 45 分あげて」 | `job_submit(timeout_min=45)` |
 | 「今何が動いてる？調査ジョブは取り消して」 | `job_list(state="active")`、`job_cancel` |
@@ -134,6 +136,9 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
 
 - ポーリングではなく **`job_wait` で待つ**よう Gemini に頼むと効率的です。指定したジョブがすべて終わればすぐ返ります
   （1 回あたり最大 45 秒）。
+- 短い調査ジョブやアクションでは、`job_submit` / `action_run` に **`wait_sec`**（0〜45 秒、既定 0）を付けると、
+  同じ呼び出しの中で完了を待って結果まで返します。時間内に終わらなければ `job_id` と状態が返るので、Gemini は
+  `job_wait` で待ち続けます。GPT の承認待ちのジョブや、`continue_from` / `after` で予約されたジョブはすぐに返ります。
 - `job_get` は Gemini のコンテキストを節約するため、既定では**要約**を返します。必要なときは「diff 全文を見せて」と
   頼んでください。
 - 編集は作業フォルダへ直接書き込まれ、失敗や取り消しの場合も**元に戻されません**。取り消せるようにしたい場合は、
@@ -141,7 +146,8 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
 
 ## 5. 自分のツールを登録する（`action_admin.py`）
 
-アクションとは、一度登録しておけば Gemini が `action_run` で実行できるコマンドや `127.0.0.1` の HTTP API です。
+アクションとは、一度登録しておけば Gemini が `action_run` で実行できるコマンド、`127.0.0.1` の HTTP API、または
+ローカルの stdio MCP サーバーの決まった 1 ツールです。
 `actions.json` は実行のたびに読み直されるため、**再起動は不要**です。PowerShell では、プレースホルダを必ず単引用符で
 囲んでください（`'{input}'`）。囲まないと波かっこが消えてしまいます。
 
@@ -166,14 +172,35 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
   --url "http://127.0.0.1:8000/api/generate" `
   --field prompt='{text}' --field max_items=20 --response file --ext .json
 
+# summarize: ローカルの stdio MCP サーバーの "summarize" ツールを呼ぶ（サーバーの起動コマンドは -- の後ろ）
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-mcp summarize `
+  --desc "Summarize text with the local MCP server" `
+  --tool summarize --arg 'text={text}' --timeout 120 `
+  -- "C:\path\to\server.exe" --stdio
+
 # 試運転・確認・削除
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test count_lines --input-file "C:\workspace\README.md"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test convert_file --input-file "C:\workspace\README.md"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test local_api --text "hello"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test summarize --text "hello"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py list
 .\.venv\Scripts\python.exe -X utf8 action_admin.py show convert_file
 .\.venv\Scripts\python.exe -X utf8 action_admin.py remove convert_file
 ```
+
+MCP アクション（`add-mcp`）について：
+
+- 1 アクションは **1 サーバーの決まった 1 ツール**です。Gemini が別のツールを選んだり、サーバーの起動コマンドを
+  変えたりすることはできません。
+- 実行は毎回**ステートレス**です。ブリッジがサーバーを起動し、`initialize` のあと `tools/call` でツールを 1 回だけ
+  呼び、サーバーを終了します。実行間で状態は保持されません。
+- サーバーからクライアントへの逆方向の要求（`sampling`、`elicitation`、`roots`）は拒否します。
+- プレースホルダが使えるのは `--arg` / `--args-file` の値（ツールの `arguments`）だけです。サーバーの起動コマンド、
+  `--cwd`、`--env` には使えません。
+- `--response text`（既定）はツールのテキストを返し、`--response file --ext .png` は最初の画像・音声（無ければ
+  テキスト）を出力ファイルに保存します。
+- サーバーは**インストール済みでバージョンを固定した**実行ファイルを登録してください。`npx -y pkg@latest` のような
+  登録は避けてください。呼び出すたびに最新版をダウンロードして実行することになります。
 
 `--desc` の説明文は Gemini に表示されます（日本語でも構いません）。出力は
 `<workspace>\outputs\<action_name>\<job_id><ext>` に保存され、`outputs\` は編集ジョブのスナップショットと diff から
@@ -186,11 +213,11 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
 ## 6. 自動起動とログ
 
 ```powershell
-# Claude Code のみ（既定）
+# Claude Code CLI のみ（既定）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace"
-# 任意：Codex（GPT）も有効にする（ジョブは job_admin.py での承認待ち）
+# 任意：Codex CLI（engine="gpt"）も有効にする（ジョブは job_admin.py での承認待ち）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt
-# 任意：Codex のジョブも承認なしで開始する（先に SECURITY.md を読んでください）
+# 任意：Codex CLI のジョブも承認なしで開始する（先に SECURITY.md を読んでください）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
@@ -199,8 +226,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninsta
 
 - `-Install` は、タスクスケジューラにタスク `gemini-local-agent-orchestrator` を登録します。ログオン時（30 秒遅延）に、
   ログオン中のみ、`-LogFile logs\public-server.log` 付きで起動します。`-EnableGpt` / `-GptAutoStart` は、`-Install`
-  に指定した場合だけサーバーに渡されます（`-GptAutoStart` には `-EnableGpt` が必須）。既定では Claude Code のみが
-  有効です。失敗時は最大 3 回まで再起動します。作業フォルダや GPT の指定を変更するには `-Install` を再実行します。
+  に指定した場合だけサーバーに渡されます（`-GptAutoStart` には `-EnableGpt` が必須）。既定では Claude Code CLI のみ
+  が有効です。失敗時は最大 3 回まで再起動します。作業フォルダや GPT の指定を変更するには `-Install` を再実行します。
   すぐに開始するには `Start-ScheduledTask -TaskName gemini-local-agent-orchestrator` を実行します。
 - `-Status` は、タスクの状態、ポート 8766 で待ち受けているプロセス、ログの末尾 20 行を表示します。
 - ログ：`logs\public-server.log`（起動時に 5 MB を超えていれば `.1` へ退避）。記録されるのはメソッド・パス・

@@ -13,7 +13,7 @@ For the threat model see [SECURITY.md](SECURITY.md).
 | `public_server.py` | Public (auth-required) mode. Flask + Authlib OAuth 2.0 authorization server and the Streamable HTTP MCP endpoint `/mcp`, served by waitress on `127.0.0.1:8766` (16 threads). |
 | `jobs.py` | Job manager: queue, slots, scheduling, worker launch (Windows Job Object), snapshots, diffs, reports, resume / handoff. |
 | `workspace.py` | Workspace root validation and the read-only `workspace_*` tools; exclusion rules; snapshot scanning. |
-| `actions.py` | `actions.json` schema, validation, placeholder substitution, `action_list` / `action_run` definitions, `run-http` helper. |
+| `actions.py` | `actions.json` schema, validation, placeholder substitution, `action_list` / `action_run` definitions, `run-http` / `run-mcp` helpers. |
 | `action_admin.py` | Operator CLI to add / test / list / remove actions. |
 | `job_admin.py` | Operator CLI to approve / reject jobs that require local approval. |
 | `setup-public.ps1` / `public_setup.py` | Interactive initial setup; writes the DPAPI-encrypted config `.private\public-config.dpapi`. |
@@ -86,8 +86,8 @@ are rejected. Tool results are JSON text in `content[0].text` with `isError` set
 | `MCP_JOBS_ENABLED=1` only | dummy-project jobs (verification) | `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`; every job needs `job_admin.py approve` |
 | `MCP_WORKSPACE_ROOT=<folder>` | **direct-edit mode** (normal use) | all 12 tools: `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`, `job_wait`, `workspace_list`, `workspace_read`, `workspace_search`, `action_list`, `action_run`, `model_list` |
 
-`MCP_GPT_ENABLED=1` adds the `engine` argument. In direct-edit mode, Claude jobs and action jobs start automatically;
-GPT jobs start automatically only with `MCP_GPT_AUTO_START=1`, otherwise they wait up to 30 minutes for
+`MCP_GPT_ENABLED=1` adds the `engine` argument. In direct-edit mode, Claude Code CLI jobs (`engine="claude"`) and
+action jobs start automatically; Codex CLI jobs (`engine="gpt"`) start automatically only with `MCP_GPT_AUTO_START=1`, otherwise they wait up to 30 minutes for
 `job_admin.py approve`.
 
 ## 4. Jobs
@@ -136,7 +136,7 @@ Terminal states: `succeeded`, `failed`, `cancelled`, `expired`, `rejected`. Comm
 | Actions | `action_invalid`, `action_mismatch`, `input_mismatch`, `input_unavailable`, `action_invalid_input`, `output_unavailable` |
 
 Warnings (the job keeps its state; `job_get` shows `warnings` only when there are any): `model_mismatch` — none of the
-models Claude reported (`modelUsage`) is the requested one. A report counts as a match only if it equals the requested
+models Claude Code CLI reported (`modelUsage`) is the requested one. A report counts as a match only if it equals the requested
 id, optionally followed by a `-YYYYMMDD` date and / or a `[variant]` suffix such as `[1m]` (case-insensitive).
 
 Unfinished jobs found at startup are marked `failed` / `gateway_restarted` and are never resumed automatically.
@@ -168,11 +168,26 @@ The newest 50 job folders are kept in `.jobs\`; older finished ones are deleted 
 | `effort` | `low` / `medium` / `high` / `xhigh` / `max` | see 4.7; same engine continuation keeps the parent's |
 | `continue_from` | 32-hex job ID | — |
 | `timeout_min` | 1–60 | 20 (never inherited) |
+| `wait_sec` | integer 0–45 (direct-edit mode only; also on `action_run`) | 0 |
+
+**`wait_sec`** waits for the new job in the same call, after the job has been registered and outside the manager
+lock (the same mechanism as `job_wait`, sharing its 4 waiter slots). The reply depends on the outcome:
+
+| Situation | Reply |
+| --- | --- |
+| `wait_sec=0`, or the submit failed | the normal submit reply (unchanged) |
+| job waits for approval (GPT without auto-start) or is scheduled (`continue_from` / `after` an unfinished job) | submit reply + `waited_sec: 0`, at once |
+| all 4 waiter slots in use | `job_id`, `state`, `waited_sec: 0` and a message (not an error) |
+| job reached a terminal state in time | the `job_get` summary + `waited_sec` |
+| still pending / running after `wait_sec` | submit reply with the current `state`, `waited_sec` and a hint to use `job_wait` |
+
+A submit wakes the runner thread immediately (and so does every finished job), so a free slot is taken without
+waiting for the next poll.
 
 Other job tools:
 
 - `job_wait(job_ids[1..5], timeout_sec 0..45, default 30)` returns `done`, `waited_sec` and each job's summary as soon
-  as all listed jobs are terminal or the time is up. At most 4 waiters at once.
+  as all listed jobs are terminal or the time is up. At most 4 waiters at once (shared with `wait_sec`).
 - `job_get(job_id, detail="summary"|"full")`. **Summary (default):** state, engine, mode, model, effort, continuation,
   `scheduled_after`, `resumable`, report cut to 4,000 characters, up to 100 changed files, `diff_available`,
   `skipped_count`, a `hint`; running GPT jobs also show `progress` (events, commands run, latest message).
@@ -199,7 +214,7 @@ Other job tools:
 
 ### 4.6 Workers: arguments and default models
 
-**Claude Code** (always):
+**Claude Code CLI** (`engine="claude"`, always):
 
 ```text
 claude --print --restricted --safe-mode --strict-mcp-config
@@ -234,7 +249,7 @@ Built-in defaults (overridable in `models.json`, 4.7):
 Launch details common to both:
 
 - **Executable lookup:** `MCP_CLAUDE_PATH` / `MCP_CODEX_PATH` (absolute path) → default install location
-  (`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`; Codex standalone
+  (`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`; Codex CLI standalone
   `%CODEX_HOME%`/`%USERPROFILE%\.codex\packages\standalone\releases\<tested version>\bin\codex.exe`) → `PATH`.
 - **Version check:** `--version` runs at startup. A version other than the tested one (`CLAUDE_EXPECTED_VERSION`,
   `CODEX_EXPECTED_VERSION` in `jobs.py`) only logs a **warning**; the server refuses to start only if `--version`
@@ -284,7 +299,7 @@ Managed with `action_admin.py` (or by hand). It is **not** writable through MCP 
 `action_list` / `action_run` (no restart). Invalid entries are skipped individually.
 
 ```json
-{"version": 1, "actions": {"<name>": { "type": "cli" | "http", ... }}}
+{"version": 1, "actions": {"<name>": { "type": "cli" | "http" | "mcp", ... }}}
 ```
 
 Common fields:
@@ -294,7 +309,7 @@ Common fields:
 | name (key) | `^[a-z][a-z0-9_]{0,31}$`, not a Windows device name; max 100 actions; file ≤ 1 MB |
 | `description` | required, ≤ 500 chars (shown to Gemini) |
 | `input` | `required` / `optional` / `none`; default `required` if `{text}`/`{input}`/stdin is used, else `none` |
-| `output_ext` | `""` or `.ext` (lowercase, 1–8 chars); requires `{output}` (or HTTP `response: "file"`) |
+| `output_ext` | `""` or `.ext` (lowercase, 1–8 chars); requires `{output}` (or HTTP / MCP `response: "file"`, which in turn requires `output_ext`) |
 | `timeout_sec` | 10–3600, default 600 |
 
 `type: "cli"`: `argv` (list, program first, ≤ 64 items; placeholders not allowed in `argv[0]`), `cwd` (absolute or
@@ -305,7 +320,7 @@ An `argv` item that does not itself start with `-` or `/` but would after substi
 `--pre=x.bat`; leading spaces ignored; the en / em dashes PowerShell accepts count as `-`) is refused — at `action_run`
 as `invalid_input`, and again when the job starts — unless `allow_leading_dash` is `true`. Items the operator wrote as
 options themselves (e.g. `--pattern={text}`) are not affected.
-The child (CLI, and the `run-http` child below) inherits the server's environment minus `MCP_*` and any name
+The child (CLI, and the `run-http` / `run-mcp` children below) inherits the server's environment minus `MCP_*` and any name
 containing `API_KEY`, `SECRET`, `TOKEN` or `PASSWORD` (case-insensitive); `env` entries are then added as written,
 even if their names look secret.
 
@@ -313,10 +328,41 @@ even if their names look secret.
 in host/port; redirects to other hosts refused), `headers`, `body` (JSON) **or** `body_text`, `response`
 `file`/`text`. Sent by a child process (`actions.py run-http`) so it is supervised like a CLI action.
 
+`type: "mcp"` — **one action = one fixed tool of one local stdio MCP server**:
+
+```json
+{"type": "mcp", "description": "...",
+ "server": {"argv": ["C:\\path\\to\\server.exe", "--stdio"], "cwd": "C:\\path\\to\\server", "env": {"K": "V"}},
+ "tool": "summarize", "arguments": {"text": "{text}", "max_words": 200},
+ "response": "text" | "file", "output_ext": ".png", "input": "required", "timeout_sec": 120}
+```
+
+- `server.argv` (≤ 64 items), `server.cwd` (absolute; default = workspace) and `server.env` are **fixed**: placeholders
+  are refused there. `tool` matches `[A-Za-z0-9_.-]{1,128}`. `arguments` is a JSON object; only its **string values**
+  are substituted (keys and non-string values are left as written).
+- `response: "text"` (default) returns the tool's text content (or `structuredContent` as JSON if there is no text),
+  plus a short note for other items. `response: "file"` requires `output_ext` and saves the first binary item (image,
+  audio, blob resource; base64-decoded) or, if there is none, the text to `{output}`. `isError: true` fails the job
+  and writes no file.
+- `build_invocation` writes the substituted request to `run.json` in the job folder
+  (`{version, kind: "mcp", server: {argv, cwd, env}, tool, arguments, response, output, timeout_sec}`) and launches
+  `python -X utf8 actions.py run-mcp <run.json>` like any other action (Job Object, timeout, cancel). The runner gets
+  the filtered environment described above; `server.env` is added only for the server, not for the runner.
+- `run-mcp` (standard library only) is **stateless**: start the server (no shell, no window) → `initialize`
+  (protocol `2025-06-18`, `capabilities: {}`) → `notifications/initialized` → one `tools/call` → close stdin, wait
+  3 s, then kill the server's process tree. Nothing survives between runs. Messages are newline-delimited JSON-RPC
+  (64 MB per message); server stderr is forwarded (256 KB cap). Requests from the server (`sampling/*`,
+  `elicitation/*`, `roots/*`, …) are answered with error `-32601`; only `ping` gets an empty result. A JSON-RPC
+  error, an early exit or the timeout fails the job with the reason on stderr.
+- Register with `action_admin.py add-mcp <name> --desc ... --tool <tool> [--arg K=V]... [--args-file PATH]
+  [--cwd DIR] [--env K=V]... [--response text|file] [--ext .png] -- <server exe> <args...>`. Use an installed,
+  version-pinned server; `npx -y pkg@latest` would download and run a different program over time.
+
 Placeholders, substituted once (no re-expansion): `{input}` absolute path of `input_path`, `{text}`, `{output}`
 absolute output path `<workspace>\outputs\<name>\<job_id><ext>`, `{workspace}`. URL values are percent-encoded.
 `action_list` exposes only name, type, description, accepted inputs, output extension and timeout — never argv, URL,
-cwd or env. The job report contains the exit code, the last 4,000 chars of stdout and 2,000 of stderr, and the output
+cwd, env, the MCP server or tool name. `action_run(name, text?, input_path?, after?, wait_sec?)` accepts `wait_sec`
+(0–45) with the same semantics as `job_submit` (4.4). The job report contains the exit code, the last 4,000 chars of stdout and 2,000 of stderr, and the output
 file (relative path, size). Example: [actions.example.json](actions.example.json).
 
 ## 7. Configuration
@@ -359,9 +405,9 @@ value. `public_server.py --check-config` validates without starting or touching 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 public_selftest.py     # OAuth, metadata, MCP, token persistence (in-process)
 .\.venv\Scripts\python.exe -X utf8 workspace_selftest.py  # root checks, exclusions, direct-edit jobs
-.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # job machinery with a fake Claude CLI
+.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # job machinery (incl. wait_sec) with a fake Claude Code CLI
 .\.venv\Scripts\python.exe -X utf8 gpt_selftest.py        # GPT worker with a fake Codex CLI
-.\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json, action_admin, action_run
+.\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json, action_admin, action_run, run-mcp (fake MCP server)
 ```
 
 The self-tests use temporary folders and fake CLIs launched through the real `SubprocessLauncher` (Job Object,

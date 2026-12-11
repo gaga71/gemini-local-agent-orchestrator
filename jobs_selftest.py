@@ -325,14 +325,17 @@ def check_static() -> None:
     sub = direct.get("job_submit", {}).get("inputSchema", {})
     sub_props = sub.get("properties", {})
     check("direct-mode job_submit schema: instruction + mode (edit / research) / continue_from / model (pattern, "
-          "max 64) / effort (low..max) / timeout_min (1-60); no engine without GPT",
+          "max 64) / effort (low..max) / timeout_min (1-60) / wait_sec (0-45, default 0); no engine without GPT",
           list(direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait", "model_list"]
-          and set(sub_props) == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min"}
+          and set(sub_props) == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min", "wait_sec"}
           and sub_props["mode"].get("enum") == ["edit", "research"]
           and sub_props["effort"].get("enum") == list(jobs.EFFORTS) == ["low", "medium", "high", "xhigh", "max"]
           and sub_props["model"].get("pattern") == jobs.MODEL_PATTERN and sub_props["model"].get("maxLength") == 64
           and sub_props["timeout_min"].get("type") == "integer" and sub_props["timeout_min"].get("minimum") == 1
           and sub_props["timeout_min"].get("maximum") == jobs.TIMEOUT_MIN_MAX == 60
+          and sub_props["wait_sec"].get("type") == "integer" and sub_props["wait_sec"].get("minimum") == 0
+          and sub_props["wait_sec"].get("maximum") == jobs.WAIT_MAX_SEC == 45
+          and sub_props["wait_sec"].get("default") == 0 and "job_wait" in sub_props["wait_sec"].get("description", "")
           and sub.get("additionalProperties") is False and sub.get("required") == ["instruction"], sorted(sub_props))
     submit_desc = direct.get("job_submit", {}).get("description", "")
     check("direct-mode job_submit / model / effort descriptions ask the client to switch model / effort flexibly "
@@ -622,10 +625,10 @@ def check_validation(jm: jobs.JobManager) -> None:
         {"instruction": "x", "cwd": "C:\\"}, {"instruction": "x", "model": "other"}, {"instruction": "x", "env": {}},
         {"instruction": "x", "effort": "high"}, {"instruction": "x", "mode": "research"},
         {"instruction": "x", "continue_from": "0" * 32}, {"instruction": "x", "engine": "claude"},
-        {"instruction": "x", "timeout_min": 5}, "not-an-object",
+        {"instruction": "x", "timeout_min": 5}, {"instruction": "x", "wait_sec": 5}, "not-an-object",
     ]
     check("job_submit rejects empty / too long / control chars / non-string / extra args (cwd, env; and model, "
-          "effort, mode, continue_from, engine, timeout_min outside the direct / GPT modes)",
+          "effort, mode, continue_from, engine, timeout_min, wait_sec outside the direct / GPT modes)",
           all(invalid_params(lambda a=a: jm.call_tool("job_submit", a)) for a in bad_args))
     check("dummy mode: job_get takes no detail, job_wait / model_list / action_list / action_run are unknown tools",
           invalid_params(lambda: jm.call_tool("job_get", {"job_id": "0" * 32, "detail": "full"}))
@@ -1659,6 +1662,101 @@ def check_wait_and_schedule(tmp: Path, managers: List[jobs.JobManager]) -> None:
         thread.join(30)
     check("the waiting job_wait calls all return done=true when the job finishes",
           len(results) == jobs.MAX_WAITERS and all(r.get("done") is True for r in results), results)
+
+    # --- job_submit の wait_sec: 入力検査 ------------------------------------------------------
+    before_ids = jobs.list_job_ids(s.root)
+    check(f"job_submit wait_sec must be an integer 0-{jobs.WAIT_MAX_SEC} (-1, {jobs.WAIT_MAX_SEC + 1}, '5', 1.5, "
+          "true, null -> INVALID_PARAMS); no job is created",
+          all(invalid_params(lambda w=w: s.call_tool("job_submit", {"instruction": "EDIT x", "wait_sec": w}))
+              for w in (-1, jobs.WAIT_MAX_SEC + 1, "5", 1.5, True, None))
+          and jobs.list_job_ids(s.root) == before_ids)
+
+    # --- wait_sec: 終わればその場で job_get の要約が返る ------------------------------------------
+    started = time.monotonic()
+    we, err, pay = send(s, instruction="EDIT finished within wait_sec", wait_sec=30)
+    elapsed = time.monotonic() - started
+    check("job_submit wait_sec=30 on a quick edit job: one call returns the finished job as the job_get summary "
+          "(state succeeded, report, changes, diff_available, hint; no diff) plus waited_sec",
+          not err and bool(we) and pay.get("job_id") == we and pay.get("state") == "succeeded"
+          and isinstance(pay.get("waited_sec"), int) and 0 <= pay["waited_sec"] <= 30 and elapsed < 25
+          and pay.get("diff_available") is True and "diff" not in pay and "detail='full'" in str(pay.get("hint"))
+          and pay.get("changes") == [{"path": "notes.txt", "status": "modified"}]
+          and isinstance((pay.get("report") or {}).get("result"), str), (pay, round(elapsed, 2)))
+    w0, err0, pay0 = send(s, instruction="research with wait_sec 0", mode="research", wait_sec=0)
+    check("job_submit wait_sec=0: the plain submission reply at once (state pending, no waited_sec)",
+          not err0 and pay0.get("state") == "pending" and "waited_sec" not in pay0, pay0)
+    wait_for(s, w0, jobs.TERMINAL)
+
+    # --- wait_sec: 時間内に終わらなければ running と waited_sec ---------------------------------------
+    started = time.monotonic()
+    wr, err, pay = send(s, instruction="WAIT:sw_auto research", mode="research", wait_sec=1)
+    elapsed = time.monotonic() - started
+    check("job_submit wait_sec=1 on a job that keeps running: returns after about 1 s with job_id, state running, "
+          "waited_sec and a message pointing to job_wait (no report yet)",
+          not err and bool(wr) and pay.get("job_id") == wr and pay.get("state") == "running"
+          and pay.get("waited_sec") in (1, 2) and 0.9 <= elapsed < 5 and pay.get("mode") == "research"
+          and "job_wait" in str(pay.get("message")) and "report" not in pay, (pay, round(elapsed, 2)))
+
+    # --- wait_sec: 予約ジョブ (未終了のジョブへの continue_from) は待たずに返る ---------------------------
+    started = time.monotonic()
+    wc, err, pay = send(s, instruction="scheduled child with wait_sec", continue_from=wr, wait_sec=30)
+    elapsed = time.monotonic() - started
+    check("job_submit wait_sec=30 on a scheduled job (continue_from a running job): returns at once without "
+          "waiting for the parent (state pending, scheduled_after, waited_sec 0)",
+          not err and bool(wc) and pay.get("state") == "pending" and pay.get("scheduled_after") == wr
+          and pay.get("waited_sec") == 0 and elapsed < 3, (pay, round(elapsed, 2)))
+    release("sw_auto")
+    wrinfo = wait_for(s, wr, jobs.TERMINAL)
+    wcinfo = wait_for(s, wc, jobs.TERMINAL)
+    check("after release, the job that outlived wait_sec and its scheduled child both succeed",
+          wrinfo.get("state") == "succeeded" and wcinfo.get("state") == "succeeded"
+          and wcinfo.get("continuation") == "resume",
+          (wrinfo.get("state"), wcinfo.get("state"), wcinfo.get("reason")))
+
+    # --- wait_sec: 同時待機数 (MAX_WAITERS) が埋まっていてもエラーにせず、作ったジョブを待たずに返す ---------------
+    hold, _, _ = send(s, instruction="WAIT:sw_hold research", mode="research")
+    wait_for(s, hold, {"running"})
+    held: List[Dict[str, Any]] = []
+
+    def holder() -> None:
+        held.append(tool(s, "job_wait", {"job_ids": [hold], "timeout_sec": 30})[0])
+
+    holders = [threading.Thread(target=holder, daemon=True) for _ in range(jobs.MAX_WAITERS)]
+    for thread in holders:
+        thread.start()
+    deadline = time.time() + 10
+    while s._waiters < jobs.MAX_WAITERS and time.time() < deadline:
+        time.sleep(0.02)
+    started = time.monotonic()
+    wq, err, pay = send(s, instruction="WAIT:sw_crowd2 research", mode="research", wait_sec=30)
+    elapsed = time.monotonic() - started
+    check(f"job_submit wait_sec=30 while {jobs.MAX_WAITERS} waits are in progress: not an error; returns at once "
+          "with the created job_id, its state and waited_sec 0 (message: too many waits, use job_wait)",
+          not err and bool(wq) and pay.get("job_id") == wq and pay.get("state") in ("pending", "running")
+          and pay.get("waited_sec") == 0 and elapsed < 3 and "too many" in str(pay.get("message")).lower()
+          and "job_wait" in str(pay.get("message")), (pay, round(elapsed, 2)))
+    release("sw_hold")
+    release("sw_crowd2")
+    for thread in holders:
+        thread.join(30)
+    wait_for(s, hold, jobs.TERMINAL)
+    wait_for(s, wq, jobs.TERMINAL)
+
+    # --- wait_sec: 運用者の承認待ち (GPT、自動開始なし) は待たずに返る ------------------------------------
+    fake_codex = tmp / "fake_session_codex.py"
+    if not fake_codex.is_file():
+        fake_codex.write_text(FAKE_SESSION_CODEX, encoding="utf-8")
+    g = new_manager("sched-gpt", gpt_launcher=session_launcher(fake_codex, jobs.codex_argv))
+    started = time.monotonic()
+    wg, err, pay = send(g, instruction="EDIT gpt job that waits for approval", engine="gpt", wait_sec=30)
+    elapsed = time.monotonic() - started
+    check("job_submit wait_sec=30 on a GPT job that needs the operator's approval: returns at once (state "
+          "pending, expires_at, waited_sec 0)",
+          not err and bool(wg) and pay.get("state") == "pending" and pay.get("engine") == "gpt"
+          and bool(pay.get("expires_at")) and pay.get("waited_sec") == 0 and elapsed < 3,
+          (pay, round(elapsed, 2)))
+    if wg:
+        tool(g, "job_cancel", {"job_id": wg})
 
     # --- job_get: detail summary (既定) / full ------------------------------------------------
     summary, _ = tool(s, "job_get", {"job_id": d1})

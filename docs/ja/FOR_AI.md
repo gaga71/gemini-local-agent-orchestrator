@@ -3,7 +3,7 @@
 [English](../../FOR_AI.md)
 
 あなたは、ユーザーの Windows PC に **gemini-local-agent-orchestrator** を導入するよう依頼された AI エージェント
-（Claude Code、Codex など）です。この文書の手順を順番に実行してください。成功条件の確認は省略しないでください。
+（Claude Code CLI、Codex CLI など）です。この文書の手順を順番に実行してください。成功条件の確認は省略しないでください。
 背景は [ARCHITECTURE.md](ARCHITECTURE.md) と [SECURITY.md](SECURITY.md) にありますが、セットアップを完了するために
 読む必要はありません。
 
@@ -22,7 +22,10 @@
    コマンドや操作手順を示し、ユーザーの完了報告を待ってください。
 4. **権限の範囲を広げない。** `jobs.py`、`public_server.py`、`workspace.py`、`actions.py` を編集しない。
    サンドボックスの指定・ツール一覧・待ち受けアドレスを変えない。ファイアウォールのポートを開けない。公開には
-   ポート 8766 の Tailscale Funnel 以外を使わない。ユーザーに頼まれない限りアクションを登録しない。
+   ポート 8766 の Tailscale Funnel 以外を使わない。ユーザーに頼まれない限りアクションを登録しない。MCP アクション
+   （`type: "mcp"`。ローカル stdio MCP サーバー 1 つの決まった 1 ツール）を頼まれた場合は、`action_admin.py add-mcp` で、
+   インストール済みで版を固定したサーバーの実行ファイルを登録する（`npx -y pkg@latest` は使わない）。プレースホルダは
+   `--arg` / `--args-file` の値にだけ置く。
 5. **表示する内容では汎用プレースホルダを使う**（`<workspace>`、`<host>.<tailnet>.ts.net`）。`.private/`、
    `.jobs/`、`logs/`、`actions.json` は決してコミットしない（`.gitignore` 済み）。
 6. 以下のコマンドはすべて **PowerShell** で、**リポジトリのルート**（この `docs/ja/` ではない）から実行します。
@@ -34,8 +37,8 @@
 
 - `<workspace>`: ワーカーが編集してよい唯一のフォルダの絶対パス（例：`C:\workspace`）。すでに存在し、ローカル
   ドライブ上にあり、ドライブのルートではなく、このリポジトリと重ならないこと。
-- Codex（GPT）ワーカーを有効にするか（`-EnableGpt`）。有効にする場合、GPT ジョブを承認なしで開始するか
-  （`-GptAutoStart`）。トレードオフを一文で説明すること：Codex のサンドボックスは作業フォルダ外のファイルを
+- Codex CLI（GPT）ワーカーを有効にするか（`-EnableGpt`）。有効にする場合、GPT ジョブを承認なしで開始するか
+  （`-GptAutoStart`）。トレードオフを一文で説明すること：Codex CLI のサンドボックスは作業フォルダ外のファイルを
   **読み取れる**。
 
 ## 2. 前提条件の確認
@@ -44,13 +47,13 @@
 python --version              # 3.11 以上であること
 tailscale status              # この PC がログイン済みで表示されること
 claude --version              # Claude Code CLI がインストール済み
-codex --version               # Codex を有効にする場合のみ
+codex --version               # Codex CLI。GPT を有効にする場合のみ
 Test-Path "<workspace>" -PathType Container
 ```
 
 **成功条件:** Python が 3.11 以上、`tailscale status` にこのマシンが表示される、`claude --version` がバージョンを
 表示する、作業フォルダの確認が `True` を返す。動作確認済みの版と異なるバージョンでも問題ありません（サーバーは警告
-するだけです）。Claude Code や Codex が未ログインなら、ユーザー自身に `claude` / `codex` を一度対話的に起動して
+するだけです）。Claude Code CLI や Codex CLI が未ログインなら、ユーザー自身に `claude` / `codex` を一度対話的に起動して
 ログインしてもらってください。
 
 ## 3. 仮想環境の作成
@@ -137,11 +140,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -Work
 **成功条件:** サーバーのログに `POST "/oauth/token" 200` に続いて `POST "/mcp" 200` が出る。ユーザーに Gemini
 （推奨モデル：**Gemini 4 Neon**）で「read_sample を呼んで」と入力してもらい、サンプルの文章が返ることを確認します。
 
+ユーザーに伝える使い方のヒント：`job_submit` / `action_run` は `wait_sec`（0〜45 秒）を受け付け、短い調査ジョブや
+アクションの結果を同じ呼び出しの中で受け取れます。長いジョブは `job_wait` で追います。
+
 ## 8. 任意：ログオン時の自動起動
 
-ユーザーが希望した場合のみ行います。GPT についてはステップ 1 と同じ選択を使います。Codex（GPT）ワーカーを有効に
-した場合だけ `-EnableGpt` を、さらに自動開始を選んだ場合だけ `-GptAutoStart` を加えます（`-GptAutoStart` には
-`-EnableGpt` が必須）。どちらも付けなければ、タスクは Claude Code のみで起動します。
+ユーザーが希望した場合のみ行います。GPT についてはステップ 1 と同じ選択を使います。Codex CLI（GPT）ワーカーを
+有効にした場合だけ `-EnableGpt` を、さらに自動開始を選んだ場合だけ `-GptAutoStart` を加えます（`-GptAutoStart` には
+`-EnableGpt` が必須）。どちらも付けなければ、タスクは Claude Code CLI のワーカーのみで起動します。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "<workspace>"
@@ -173,7 +179,7 @@ Setup result: SUCCESS | PARTIAL | FAILED
 - Python venv:        OK (Python x.y.z)
 - Tailscale Funnel:   OK (https://<host>.<tailnet>.ts.net -> 127.0.0.1:8766)
 - Config (.private):  present (created by the user)
-- CheckConfig:        OK (Claude Code vX, Codex vY or "disabled"; version warnings: none | <list>)
+- CheckConfig:        OK (Claude Code CLI vX, Codex CLI vY or "disabled"; version warnings: none | <list>)
 - Server:             running; local 200, public 200
 - Gemini connector:   connected | waiting for user (<which step>)
 - Workspace:          <workspace>

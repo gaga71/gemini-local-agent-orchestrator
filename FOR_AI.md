@@ -2,7 +2,7 @@
 
 [日本語版 / Japanese](docs/ja/FOR_AI.md)
 
-You are an AI agent (Claude Code, Codex, or similar) asked to install **gemini-local-agent-orchestrator** on the
+You are an AI agent (Claude Code CLI, Codex CLI, or similar) asked to install **gemini-local-agent-orchestrator** on the
 user's Windows PC. Follow this document step by step. Do not skip the success checks. Background is in
 [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md); you do not need to read them to complete setup.
 
@@ -21,7 +21,10 @@ user's Windows PC. Follow this document step by step. Do not skip the success ch
    Print the exact command or click path, then wait for the user to confirm.
 4. **Do not widen the scope.** Do not edit `jobs.py`, `public_server.py`, `workspace.py` or `actions.py`; do not
    change sandbox flags, tool lists, or bind address; do not open firewall ports; do not use anything other than
-   Tailscale Funnel on port 8766 for exposure. Do not register actions unless the user asks.
+   Tailscale Funnel on port 8766 for exposure. Do not register actions unless the user asks. If the user asks for an
+   MCP action (`type: "mcp"`, one fixed tool of one local stdio MCP server), register it with
+   `action_admin.py add-mcp` pointing at an installed, version-pinned server executable — not `npx -y pkg@latest` —
+   and put placeholders only in `--arg` / `--args-file` values.
 5. **Use generic placeholders** in everything you print: `<workspace>`, `<host>.<tailnet>.ts.net`. Never commit
    `.private/`, `.jobs/`, `logs/` or `actions.json` (they are in `.gitignore`).
 6. All commands below run in **PowerShell** from the repository root. Use
@@ -33,8 +36,8 @@ Ask for, or confirm from the user's prompt:
 
 - `<workspace>`: absolute path of the single folder the workers may edit (e.g. `C:\workspace`). It must already exist,
   be on a local drive, not be a drive root, and not overlap this repository.
-- Whether to enable the Codex (GPT) worker (`-EnableGpt`), and if so whether GPT jobs should start without approval
-  (`-GptAutoStart`). Explain the trade-off in one sentence: Codex's sandbox can **read** files outside the workspace.
+- Whether to enable the Codex CLI (GPT) worker (`-EnableGpt`), and if so whether GPT jobs should start without approval
+  (`-GptAutoStart`). Explain the trade-off in one sentence: Codex CLI's sandbox can **read** files outside the workspace.
 
 ## 2. Check prerequisites
 
@@ -42,13 +45,13 @@ Ask for, or confirm from the user's prompt:
 python --version              # must be 3.11 or newer
 tailscale status              # must show this PC as logged in
 claude --version              # Claude Code CLI installed
-codex --version               # only if Codex is enabled
+codex --version               # Codex CLI; only if GPT is enabled
 Test-Path "<workspace>" -PathType Container
 ```
 
 **Success:** Python ≥ 3.11, `tailscale status` lists this machine, `claude --version` prints a version, the workspace
-test prints `True`. A version different from the tested one is fine (the server only warns). If Claude Code or Codex
-is not signed in, ask the user to run `claude` / `codex` once interactively and sign in themselves.
+test prints `True`. A version different from the tested one is fine (the server only warns). If Claude Code CLI or
+Codex CLI is not signed in, ask the user to run `claude` / `codex` once interactively and sign in themselves.
 
 ## 3. Create the virtual environment
 
@@ -132,11 +135,14 @@ sign in with the operator password on the consent page.
 **Success:** the server log shows `POST "/oauth/token" 200` followed by `POST "/mcp" 200`. Ask the user to type in
 Gemini (recommended model: **Gemini 4 Neon**): "Call read_sample." — it should return the sample text.
 
+Usage hint to pass on: `job_submit` / `action_run` accept `wait_sec` (0–45 s) to get the result of a short research
+job or action in the same call; longer jobs are followed with `job_wait`.
+
 ## 8. Optional: start at logon
 
 Only if the user wants it. Use the same GPT choice as in step 1: add `-EnableGpt` only if the user enabled the Codex
-(GPT) worker, and `-GptAutoStart` only if they also chose auto-start (`-GptAutoStart` requires `-EnableGpt`). Without
-them, the task starts Claude Code only.
+CLI (GPT) worker, and `-GptAutoStart` only if they also chose auto-start (`-GptAutoStart` requires `-EnableGpt`). Without
+them, the task starts the Claude Code CLI worker only.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "<workspace>"
@@ -168,7 +174,7 @@ Setup result: SUCCESS | PARTIAL | FAILED
 - Python venv:        OK (Python x.y.z)
 - Tailscale Funnel:   OK (https://<host>.<tailnet>.ts.net -> 127.0.0.1:8766)
 - Config (.private):  present (created by the user)
-- CheckConfig:        OK (Claude Code vX, Codex vY or "disabled"; version warnings: none | <list>)
+- CheckConfig:        OK (Claude Code CLI vX, Codex CLI vY or "disabled"; version warnings: none | <list>)
 - Server:             running; local 200, public 200
 - Gemini connector:   connected | waiting for user (<which step>)
 - Workspace:          <workspace>
