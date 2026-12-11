@@ -227,6 +227,15 @@ def check_static() -> None:
           "engine",
           set(plain_direct["job_submit"]["inputSchema"]["properties"])
           == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min"})
+    check("direct-mode job tools (with and without GPT) end with job_wait + model_list; dummy mode has neither",
+          list(gpt) == list(plain_direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait",
+                                              "model_list"]
+          and list(dummy_gpt) == list(plain_dummy) == ["job_submit", "job_get", "job_cancel", "job_list"],
+          (list(gpt), list(dummy_gpt)))
+    check("direct mode with GPT: tool descriptions show the GPT defaults from the model table",
+          "gpt edit gpt-6.1-sol / high" in gpt["job_submit"]["description"]
+          and "gpt research gpt-6-luna / xhigh" in props["model"]["description"]
+          and "gpt edit" not in plain_direct["job_submit"]["description"], props["model"]["description"])
     check("direct mode with GPT: job_submit takes instruction + optional engine / mode / continue_from / model / "
           "effort / timeout_min (1-60); still no path/cwd/argv/env",
           set(props) == {"instruction", "engine", "mode", "continue_from", "model", "effort", "timeout_min"}
@@ -355,6 +364,7 @@ def check_config() -> None:
 def check_jobs(tmp: Path, claude: jobs.SubprocessLauncher, gpt: jobs.SubprocessLauncher,
                managers: List[jobs.JobManager]) -> None:
     def new_manager(name: str, with_gpt: bool = True, **kw: Any) -> jobs.JobManager:
+        kw.setdefault("models_path", tmp / "models-absent.json")  # 実際の models.json の有無に左右されない
         jm = jobs.JobManager(claude, root=tmp / name, poll_interval=0.05, gpt_launcher=gpt if with_gpt else None, **kw)
         jm.prepare()
         managers.append(jm)
@@ -478,7 +488,8 @@ def check_research_continue(tmp: Path, claude: jobs.SubprocessLauncher, gpt_dyn:
     ws.mkdir()
     (ws / "sample.txt").write_bytes(b"before\n")
     r = jobs.JobManager(claude, root=tmp / "research", poll_interval=0.05, gpt_launcher=gpt_dyn,
-                        workspace_root=workspace.check_root(str(ws)), gpt_auto_start=True)
+                        workspace_root=workspace.check_root(str(ws)), gpt_auto_start=True,
+                        models_path=tmp / "models-absent.json")
     r.prepare()
     managers.append(r)
     r.start()
@@ -580,6 +591,48 @@ def check_research_continue(tmp: Path, claude: jobs.SubprocessLauncher, gpt_dyn:
     info = wait_for(r, jp)
     check("cancelled GPT job: state cancelled, progress no longer shown",
           info.get("state") == "cancelled" and "progress" not in info, (info.get("state"), info.get("reason")))
+
+    # --- モデル表: 短縮名 (sol / luna) の解決・別エンジンの名前の拒否・未登録 ID の通過・model_list -----------
+    payload, is_error = tool(r, "job_submit", {"instruction": "INFO alias sol", "engine": "gpt",
+                                               "mode": "research", "model": "sol"})
+    info = wait_for(r, str(payload.get("job_id") or ""))
+    argv = [str(a) for a in info_result(info).get("argv") or []]
+    check("GPT alias 'sol' -> gpt-6.1-sol: job_submit / job_get show the id and codex got --model gpt-6.1-sol",
+          not is_error and payload.get("model") == "gpt-6.1-sol" and info.get("state") == "succeeded"
+          and info.get("model") == "gpt-6.1-sol" and after(argv, "--model") == "gpt-6.1-sol",
+          (payload, info.get("state"), info.get("reason"), argv))
+    payload, is_error = tool(r, "job_submit", {"instruction": "INFO alias LUNA", "engine": "gpt",
+                                               "mode": "research", "model": "LUNA"})
+    info = wait_for(r, str(payload.get("job_id") or ""))
+    argv = [str(a) for a in info_result(info).get("argv") or []]
+    check("GPT alias 'LUNA' (case-insensitive) -> --model gpt-6-luna",
+          not is_error and payload.get("model") == "gpt-6-luna" and after(argv, "--model") == "gpt-6-luna",
+          (payload, argv))
+    payload, is_error = tool(r, "job_submit", {"instruction": "INFO new model", "engine": "gpt",
+                                               "mode": "research", "model": "gpt-7-nova"})
+    info = wait_for(r, str(payload.get("job_id") or ""))
+    argv = [str(a) for a in info_result(info).get("argv") or []]
+    check("unlisted GPT model id 'gpt-7-nova' passes through unchanged to --model",
+          not is_error and payload.get("model") == "gpt-7-nova" and info.get("state") == "succeeded"
+          and after(argv, "--model") == "gpt-7-nova", (payload, argv))
+    wrong = [tool(r, "job_submit", {"instruction": "x", "engine": engine, "model": model})
+             for engine, model in (("gpt", "opus"), ("gpt", "claude-fable-5-2"), ("claude", "sol"))]
+    check("a model of the other engine -> model_wrong_engine (opus / claude-fable-5-2 with gpt, sol with claude); "
+          "the message suggests the right engine",
+          [(p.get("error"), p.get("model_engine")) for p, _ in wrong]
+          == [("model_wrong_engine", "claude"), ("model_wrong_engine", "claude"), ("model_wrong_engine", "gpt")]
+          and all(is_error and "job_id" not in p for p, is_error in wrong)
+          and "engine='gpt'" in str(wrong[2][0].get("message")), [p for p, _ in wrong])
+    listed, is_error = tool(r, "model_list", {})
+    engines = listed.get("engines") or {}
+    check("model_list (GPT enabled): claude and gpt with defaults and aliases",
+          not is_error and list(engines) == ["claude", "gpt"]
+          and (engines.get("gpt") or {}).get("defaults") == {
+              "edit": {"model": jobs.CODEX_MODEL, "effort": jobs.CODEX_EFFORT},
+              "research": {"model": jobs.CODEX_RESEARCH_MODEL, "effort": jobs.CODEX_RESEARCH_EFFORT}}
+          and {"id": "gpt-6.1-sol", "aliases": ["sol"]} in ((engines.get("gpt") or {}).get("models") or [])
+          and {"id": "claude-opus-5-5", "aliases": ["opus"]} in ((engines.get("claude") or {}).get("models") or []),
+          listed)
 
 
 def check_http(tmp: Path, managers: List[jobs.JobManager]) -> None:

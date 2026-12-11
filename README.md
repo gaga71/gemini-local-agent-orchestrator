@@ -64,11 +64,11 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"` (add `-EnableGpt -GptAutoStart` for Codex)
 5. Add a custom connector in Gemini with `https://<host>.<tailnet>.ts.net/mcp`, then `.\setup-public.ps1 -SetRedirect "<uri>"`
 
-## MCP tools (direct-edit mode)
+## MCP tools (direct-edit mode, 12 tools)
 
 | Tool | Description |
 | --- | --- |
-| `job_submit` | Submit an `edit` or `research` job (`engine`, `model`, `effort`, `continue_from`, `timeout_min` optional) |
+| `job_submit` | Submit an `edit` or `research` job (`engine`, `model`, `effort`, `continue_from`, `timeout_min` optional; `model` takes an id or an alias such as `opus` / `sol`) |
 | `job_wait` | Wait up to 45 s for 1–5 jobs to finish; returns their summaries |
 | `job_get` | Get a job's state and result (`detail="summary"` by default, `"full"` for full report and diff) |
 | `job_list` | List recent jobs and the edit / research / action slots in use |
@@ -78,7 +78,13 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 | `workspace_search` | Plain substring search across the workspace |
 | `action_list` | List the operator-registered local actions and the inputs they take |
 | `action_run` | Run a registered action as a job (`text`, `input_path`, `after` optional) |
+| `model_list` | List the known worker models, their aliases and the default model / effort per engine and mode |
 | `read_sample` | Return a fixed sample file (connection check) |
+
+Models: aliases and defaults come from `models.json` (copy `models.example.json`; gitignored). Without it a built-in
+table is used. It is re-read on every `job_submit` / `model_list` (no restart). Unlisted model ids are passed through
+as is, so new models work at once; a name that belongs to the other engine is refused (`model_wrong_engine`). If
+Claude reports a different model than requested, the job still succeeds with `warnings: ["model_mismatch"]`.
 
 ## Requirements
 

@@ -65,6 +65,8 @@ if "LINK" in text:
     os.link("sample.txt", "linked.txt")
 if "WRONGMODEL" in text:
     model = "some-other-model"
+if "DATEDMODEL" in text:
+    model = "claude-opus-5-5-20261101[1m]"
 if "SPAWN" in text:
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
     with open("child.pid", "w", encoding="ascii") as f:
@@ -292,7 +294,7 @@ def check_static() -> None:
     sub_props = sub.get("properties", {})
     check("direct-mode job_submit schema: instruction + mode (edit / research) / continue_from / model (pattern, "
           "max 64) / effort (low..max) / timeout_min (1-60); no engine without GPT",
-          list(direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait"]
+          list(direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait", "model_list"]
           and set(sub_props) == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min"}
           and sub_props["mode"].get("enum") == ["edit", "research"]
           and sub_props["effort"].get("enum") == list(jobs.EFFORTS) == ["low", "medium", "high", "xhigh", "max"]
@@ -322,6 +324,56 @@ def check_static() -> None:
           and wait_schema.get("additionalProperties") is False
           and [t["name"] for t in jobs.JOB_TOOLS] == ["job_submit", "job_get", "job_cancel", "job_list"]
           and "detail" not in jobs.JOB_TOOLS[1]["inputSchema"]["properties"], (sorted(get_schema), sorted(wait_props)))
+    model_list_tool = direct.get("model_list", {})
+    check("direct-mode model_list takes no arguments (properties {}, additionalProperties false, read-only); it is "
+          "a job tool (ALL_JOB_TOOL_NAMES) but not in the dummy-mode JOB_TOOLS",
+          model_list_tool.get("inputSchema") == {"type": "object", "properties": {}, "additionalProperties": False}
+          and model_list_tool.get("annotations", {}).get("readOnlyHint") is True
+          and "model_list" in jobs.ALL_JOB_TOOL_NAMES and "model_list" not in jobs.JOB_TOOL_NAMES
+          and "alias" in model_list_tool.get("description", "")
+          and "model_list" in sub_props.get("model", {}).get("description", ""), model_list_tool)
+
+    # --- モデル表 (models.json) の解決と、報告されたモデルの照合 (厳密な一致) ---------------------------
+    table = jobs.load_models(Path(tempfile.gettempdir()) / f"no-models-{uuid.uuid4().hex}.json")
+    check("model table without models.json = the built-in table (claude: opus / fable / sonnet, gpt: sol / luna; "
+          "defaults claude edit claude-opus-5-5 / xhigh, research claude-fable-5-2 / high, gpt edit gpt-6.1-sol / "
+          "high, research gpt-6-luna / xhigh)",
+          table == jobs.BUILTIN_MODELS and table is not jobs.BUILTIN_MODELS
+          and table["claude"]["models"] == {"claude-opus-5-5": ["opus"], "claude-fable-5-2": ["fable"],
+                                            "claude-sonnet-5-5": ["sonnet"]}
+          and table["gpt"]["models"] == {"gpt-6.1-sol": ["sol"], "gpt-6-luna": ["luna"]}
+          and jobs.table_defaults(table, "claude", "edit") == ("claude-opus-5-5", "xhigh")
+          and jobs.table_defaults(table, "claude", "research") == ("claude-fable-5-2", "high")
+          and jobs.table_defaults(table, "gpt", "edit") == ("gpt-6.1-sol", "high")
+          and jobs.table_defaults(table, "gpt", "research") == ("gpt-6-luna", "xhigh"), table)
+    resolved = {name: jobs.resolve_model(engine, name, table) for engine, name in (
+        ("claude", "opus"), ("claude", "OPUS"), ("claude", "Claude-Sonnet-5-5"), ("gpt", "sol"), ("gpt", "LUNA"),
+        ("claude", "sol"), ("claude", "gpt-6-luna"), ("gpt", "fable"), ("claude", "claude-opus-6-0"),
+        ("gpt", "gpt-7"), ("claude", "-x"), ("claude", "a b"))}
+    check("resolve_model: aliases / ids of the engine -> exact id (case-insensitive); another engine's alias / id -> "
+          "(its id, that engine); unlisted well-formed ids pass through unchanged; malformed -> (None, None)",
+          resolved == {
+              "opus": ("claude-opus-5-5", None), "OPUS": ("claude-opus-5-5", None),
+              "Claude-Sonnet-5-5": ("claude-sonnet-5-5", None), "sol": ("gpt-6.1-sol", "gpt"),
+              "LUNA": ("gpt-6-luna", None), "gpt-6-luna": ("gpt-6-luna", "gpt"),
+              "fable": ("claude-fable-5-2", "claude"), "claude-opus-6-0": ("claude-opus-6-0", None),
+              "gpt-7": ("gpt-7", None),
+              "-x": (None, None), "a b": (None, None)}, resolved)
+    reported = {
+        "exact": jobs.model_reported("claude-opus-5-5", ["claude-opus-5-5"]),
+        "dated": jobs.model_reported("claude-opus-5-5", ["claude-haiku-5-0", "claude-opus-5-5-20261101"]),
+        "variant": jobs.model_reported("claude-opus-5-5", ["Claude-Opus-5-5[1m]"]),
+        "dated+variant": jobs.model_reported("claude-opus-5-5", ["claude-opus-5-5-20261101[1m]"]),
+        "longer name": jobs.model_reported("claude-opus-5", ["claude-opus-5-5"]),
+        "other": jobs.model_reported("claude-opus-5-5", ["some-other-model"]),
+        "prefix": jobs.model_reported("claude-opus-5-5", ["x-claude-opus-5-5"]),
+        "short date": jobs.model_reported("claude-opus-5-5", ["claude-opus-5-5-2026"]),
+        "regex chars": jobs.model_reported("gpt-6.1-sol", ["gpt-6x1-sol"]),
+    }
+    check("model_reported: exact match, -YYYYMMDD and [variant] suffixes count; longer names, prefixes, other "
+          "suffixes and '.' as a wildcard do not",
+          reported == {"exact": True, "dated": True, "variant": True, "dated+variant": True, "longer name": False,
+                       "other": False, "prefix": False, "short date": False, "regex chars": False}, reported)
 
     args = list(jobs.CLAUDE_ARGS)
 
@@ -542,9 +594,11 @@ def check_validation(jm: jobs.JobManager) -> None:
     check("job_submit rejects empty / too long / control chars / non-string / extra args (cwd, env; and model, "
           "effort, mode, continue_from, engine, timeout_min outside the direct / GPT modes)",
           all(invalid_params(lambda a=a: jm.call_tool("job_submit", a)) for a in bad_args))
-    check("dummy mode: job_get takes no detail, job_wait / action_list / action_run are unknown tools",
+    check("dummy mode: job_get takes no detail, job_wait / model_list / action_list / action_run are unknown tools",
           invalid_params(lambda: jm.call_tool("job_get", {"job_id": "0" * 32, "detail": "full"}))
           and invalid_params(lambda: jm.call_tool("job_wait", {"job_ids": ["0" * 32]}))
+          and invalid_params(lambda: jm.call_tool("model_list", {}))
+          and invalid_params(lambda: jm.list_models())
           and invalid_params(lambda: jm.call_tool("action_list", {}))
           and invalid_params(lambda: jm.call_tool("action_run", {"name": "x"})))
     check("unknown job_id -> not_found (isError)", tool(jm, "job_get", {"job_id": "0" * 32})[1])
@@ -654,6 +708,7 @@ def check_public_integration(tmp: Path, managers: List[jobs.JobManager]) -> None
 
 def run_scenarios(tmp: Path, launcher: jobs.SubprocessLauncher, managers: List[jobs.JobManager]) -> None:
     def new_manager(name: str, start: bool = True, worker: Any = None, **kw: Any) -> jobs.JobManager:
+        kw.setdefault("models_path", tmp / "models-absent.json")  # 実際の models.json の有無に左右されない
         jm = jobs.JobManager(worker or launcher, root=tmp / name, poll_interval=0.05, **kw)
         jm.prepare()
         managers.append(jm)  # 最後に shutdown してロックを解放する
@@ -760,13 +815,31 @@ def run_scenarios(tmp: Path, launcher: jobs.SubprocessLauncher, managers: List[j
         ("OUTSIDE", "files_written_outside_work", "worker wrote into the job folder outside work"),
         ("LINK", "unsafe_work_tree", "hard link created in the work folder"),
         ("FAIL", "cli_failed", "CLI exited with an error"),
-        ("WRONGMODEL", "model_mismatch", "CLI reported a different model"),
     ]:
         jid, _, _ = submit(m, text)
         decide(m, jid)
         info = wait_for(m, jid, jobs.TERMINAL)
         check(f"{label} -> failed ({reason})",
               info.get("state") == "failed" and info.get("reason") == reason, (info.get("state"), info.get("reason")))
+
+    # --- 報告されたモデルが指定と違う: 失敗にせず warnings: ["model_mismatch"] ---------------------------
+    jid, _, _ = submit(m, "WRONGMODEL")
+    decide(m, jid)
+    info = wait_for(m, jid, jobs.TERMINAL)
+    rec = jobs.read_json(m.root / jid / "job.json") if jid else None
+    check("CLI reported a different model -> succeeded with warnings ['model_mismatch'] (job.json too)",
+          info.get("state") == "succeeded" and info.get("reason") is None
+          and info.get("warnings") == ["model_mismatch"] and isinstance(rec, dict)
+          and rec.get("warnings") == ["model_mismatch"]
+          and (info.get("report") or {}).get("models_used") == ["some-other-model"],
+          (info.get("state"), info.get("reason"), info.get("warnings")))
+    jid, _, _ = submit(m, "DATEDMODEL")
+    decide(m, jid)
+    info = wait_for(m, jid, jobs.TERMINAL)
+    check("CLI reported the requested model with a date / [1m] suffix -> succeeded, no warnings key in job_get",
+          info.get("state") == "succeeded" and "warnings" not in info
+          and (info.get("report") or {}).get("models_used") == ["claude-opus-5-5-20261101[1m]"],
+          (info.get("state"), info.get("reason"), info.get("warnings")))
 
     # --- Job Object に入れられなければ実行しない ------------------------------------------
     original = jobs.WinJobObject.assign_and_resume
@@ -1052,9 +1125,11 @@ def check_direct_features(tmp: Path, managers: List[jobs.JobManager]) -> None:
     notes.write_text("start\n", encoding="utf-8")
     root = workspace.check_root(str(ws))
 
-    def new_manager(name: str, start: bool = True, gpt: bool = False) -> jobs.JobManager:
+    def new_manager(name: str, start: bool = True, gpt: bool = False,
+                    models_path: Optional[Path] = None) -> jobs.JobManager:
         jm = jobs.JobManager(claude, root=tmp / name, poll_interval=0.05, workspace_root=root,
-                             gpt_launcher=codex if gpt else None, gpt_auto_start=gpt)
+                             gpt_launcher=codex if gpt else None, gpt_auto_start=gpt,
+                             models_path=models_path or tmp / "models-absent.json")
         jm.prepare()
         managers.append(jm)  # 最後に shutdown してロックを解放する
         if start:
@@ -1102,6 +1177,97 @@ def check_direct_features(tmp: Path, managers: List[jobs.JobManager]) -> None:
         tool(v, "job_cancel", {"job_id": jv})
     _, is_error, payload = send(v, instruction="x", continue_from="0" * 32)
     check("continue_from an unknown job -> not_found", is_error and payload.get("error") == "not_found", payload)
+
+    # --- モデル表: 短縮名の解決・別エンジンの名前の拒否・未登録 ID の通過・model_list ---------------------
+    wrong = [send(v, instruction="x", model=name) for name in ("sol", "GPT-6-LUNA")]
+    check("model of another engine (alias 'sol' / id 'GPT-6-LUNA') with engine claude -> model_wrong_engine "
+          "(isError; names engine gpt, not enabled here); nothing is created",
+          all(is_error and p.get("error") == "model_wrong_engine" and p.get("model_engine") == "gpt"
+              and p.get("engine") == "claude" and "not enabled" in str(p.get("message"))
+              and "model_list" in str(p.get("message")) and not jid for jid, is_error, p in wrong)
+          and wrong[0][2].get("model") == "sol", [p for _, _, p in wrong])
+    alias_ids = []
+    for name in ("opus", "Sonnet", "FABLE"):
+        jid, is_error, payload = send(v, instruction="x", model=name)
+        alias_ids.append((name, is_error, payload.get("model"),
+                          (jobs.read_json(v.root / jid / "job.json") or {}).get("model") if jid else None))
+        if jid:
+            tool(v, "job_cancel", {"job_id": jid})
+    check("aliases resolve to the exact id (case-insensitive): opus -> claude-opus-5-5, Sonnet -> "
+          "claude-sonnet-5-5, FABLE -> claude-fable-5-2; job_submit and job.json show the id",
+          alias_ids == [("opus", False, "claude-opus-5-5", "claude-opus-5-5"),
+                        ("Sonnet", False, "claude-sonnet-5-5", "claude-sonnet-5-5"),
+                        ("FABLE", False, "claude-fable-5-2", "claude-fable-5-2")], alias_ids)
+    jn, is_error, payload = send(v, instruction="x", model="Claude-Opus-6-0-Preview")
+    check("an unlisted (new) model id is accepted and passed through unchanged",
+          not is_error and payload.get("model") == "Claude-Opus-6-0-Preview", payload)
+    if jn:
+        tool(v, "job_cancel", {"job_id": jn})
+    listed, is_error = tool(v, "model_list", {})
+    claude_entry = (listed.get("engines") or {}).get("claude") or {}
+    check("model_list (GPT disabled): only engine claude, its defaults and models with aliases, and the note",
+          not is_error and list(listed.get("engines") or {}) == ["claude"]
+          and claude_entry.get("defaults") == {"edit": {"model": "claude-opus-5-5", "effort": "xhigh"},
+                                               "research": {"model": "claude-fable-5-2", "effort": "high"}}
+          and claude_entry.get("models") == [{"id": "claude-opus-5-5", "aliases": ["opus"]},
+                                             {"id": "claude-fable-5-2", "aliases": ["fable"]},
+                                             {"id": "claude-sonnet-5-5", "aliases": ["sonnet"]}]
+          and listed.get("note") == ("Pass any alias or model id to job_submit(model=...). Unlisted new model IDs "
+                                     "are also accepted."), listed)
+    check("model_list rejects arguments -> INVALID_PARAMS",
+          invalid_params(lambda: v.call_tool("model_list", {"engine": "claude"})))
+
+    # --- models.json: 読み込み・呼び出しのたびの読み直し・壊れていれば組み込み表へ戻る ------------------------
+    models_file = tmp / "features-models.json"
+    models_file.write_text(json.dumps({"version": 1, "engines": {"claude": {
+        "models": {"claude-opus-6-0": ["opus6", "next"], "claude-opus-5-5": ["opus"]},
+        "defaults": {"research": ["opus6", "medium"]}}}}), encoding="utf-8")
+    mf = new_manager("features-models", start=False, models_path=models_file)
+    listed, _ = tool(mf, "model_list", {})
+    entry = (listed.get("engines") or {}).get("claude") or {}
+    jr, _, research_payload = send(mf, instruction="x", mode="research")
+    je, _, alias_payload = send(mf, instruction="x", model="NEXT")
+    for jid in (jr, je):
+        if jid:
+            tool(mf, "job_cancel", {"job_id": jid})
+    check("models.json: models / aliases replace the claude list, a default given as an alias is resolved, the "
+          "edit default not given stays built-in; job_submit uses them",
+          entry.get("models") == [{"id": "claude-opus-6-0", "aliases": ["opus6", "next"]},
+                                  {"id": "claude-opus-5-5", "aliases": ["opus"]}]
+          and entry.get("defaults") == {"edit": {"model": "claude-opus-5-5", "effort": "xhigh"},
+                                        "research": {"model": "claude-opus-6-0", "effort": "medium"}}
+          and research_payload.get("model") == "claude-opus-6-0" and research_payload.get("effort") == "medium"
+          and alias_payload.get("model") == "claude-opus-6-0", (listed, research_payload, alias_payload))
+    models_file.write_text(json.dumps({"version": 1, "engines": {"claude": {
+        "models": {"claude-haiku-5-0": ["haiku"]}}}}), encoding="utf-8")
+    listed, _ = tool(mf, "model_list", {})
+    jh, _, haiku_payload = send(mf, instruction="x", model="haiku")
+    if jh:
+        tool(mf, "job_cancel", {"job_id": jh})
+    check("models.json is re-read on every call (no restart): an edited file takes effect at once",
+          [m.get("id") for m in ((listed.get("engines") or {}).get("claude") or {}).get("models") or []]
+          == ["claude-haiku-5-0"] and haiku_payload.get("model") == "claude-haiku-5-0", (listed, haiku_payload))
+    broken = [
+        b"{not json", json.dumps({"engines": {}}).encode(),
+        json.dumps({"version": 1, "engines": {"llama": {}}}).encode(),
+        json.dumps({"version": 1, "engines": {"claude": {"models": {"-bad": []}}}}).encode(),
+        json.dumps({"version": 1, "engines": {"claude": {"models": {"a": ["x", "X"]}}}}).encode(),
+        json.dumps({"version": 1, "engines": {"claude": {"defaults": {"edit": ["sol", "high"]}}}}).encode(),
+        json.dumps({"version": 1, "engines": {"claude": {"defaults": {"edit": ["opus", "ultra"]}}}}).encode(),
+    ]
+    fallbacks = []
+    for data in broken:
+        models_file.write_bytes(data)
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            listed, is_error = tool(mf, "model_list", {})
+        claude_models = ((listed.get("engines") or {}).get("claude") or {}).get("models") or []
+        fallbacks.append(not is_error and [m.get("id") for m in claude_models]
+                         == list(jobs.BUILTIN_MODELS["claude"]["models"])
+                         and "features-models.json" in log.getvalue() and "built-in model table" in log.getvalue())
+    check("a broken models.json (bad JSON / format / engine / model id / duplicate name / default of another "
+          "engine / bad effort) -> warning in the log and the built-in table is used",
+          all(fallbacks), fallbacks)
 
     # --- Claude の調査ジョブ (Read のみ・既定 claude-fable-5-2 / high・差分なし) ---------------------
     f = new_manager("features")
@@ -1322,6 +1488,29 @@ def check_direct_features(tmp: Path, managers: List[jobs.JobManager]) -> None:
           and info.get("continuation") == "handoff" and info.get("resumable") is True,
           (info.get("state"), info.get("reason"), argv, stdin[:300]))
 
+    # --- GPT 有効時のモデル表: model_list は両エンジン、別エンジンの名前は engine の指定を案内する --------------
+    listed, is_error = tool(g, "model_list", {})
+    engines = listed.get("engines") or {}
+    check("model_list (GPT enabled): engines claude and gpt; gpt defaults gpt-6.1-sol / high and gpt-6-luna / "
+          "xhigh, models gpt-6.1-sol (sol) and gpt-6-luna (luna)",
+          not is_error and list(engines) == ["claude", "gpt"]
+          and (engines.get("gpt") or {}).get("defaults") == {"edit": {"model": "gpt-6.1-sol", "effort": "high"},
+                                                            "research": {"model": "gpt-6-luna", "effort": "xhigh"}}
+          and (engines.get("gpt") or {}).get("models") == [{"id": "gpt-6.1-sol", "aliases": ["sol"]},
+                                                          {"id": "gpt-6-luna", "aliases": ["luna"]}], listed)
+    jw, is_error, payload = send(g, instruction="x", engine="gpt", model="opus")
+    check("engine gpt with model 'opus' -> model_wrong_engine, the message suggests engine='claude'",
+          is_error and not jw and payload.get("error") == "model_wrong_engine"
+          and payload.get("model_engine") == "claude" and "engine='claude'" in str(payload.get("message"))
+          and "not enabled" not in str(payload.get("message")), payload)
+    ja, is_error, payload = send(g, instruction="EDIT via alias", engine="claude", model="sonnet", effort="low")
+    info, call, argv = finished(g, ja)
+    check("alias on a real run: model 'sonnet' -> --model claude-sonnet-5-5, the reported model matches (succeeded, "
+          "no warnings)",
+          not is_error and payload.get("model") == "claude-sonnet-5-5" and info.get("state") == "succeeded"
+          and opt(argv, "--model") == "claude-sonnet-5-5" and info.get("model") == "claude-sonnet-5-5"
+          and "warnings" not in info, (payload, info.get("state"), info.get("reason"), argv))
+
 
 def check_wait_and_schedule(tmp: Path, managers: List[jobs.JobManager]) -> None:
     """直接編集モードの job_wait・job_get の detail (summary / full)・予約実行 (未終了のジョブへの continue_from)・
@@ -1336,6 +1525,7 @@ def check_wait_and_schedule(tmp: Path, managers: List[jobs.JobManager]) -> None:
     root = workspace.check_root(str(ws))
 
     def new_manager(name: str, **kw: Any) -> jobs.JobManager:
+        kw.setdefault("models_path", tmp / "models-absent.json")  # 実際の models.json の有無に左右されない
         jm = jobs.JobManager(claude, root=tmp / name, poll_interval=0.05, workspace_root=root, **kw)
         jm.prepare()
         managers.append(jm)  # 最後に shutdown してロックを解放する

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "engines": {
+    "claude": {
+      "models": {
+        "claude-opus-5-5": ["opus"],
+        "claude-fable-5-2": ["fable"],
+        "claude-sonnet-5-5": ["sonnet"]
+      },
+      "defaults": {
+        "edit": ["claude-opus-5-5", "xhigh"],
+        "research": ["claude-fable-5-2", "high"]
+      }
+    },
+    "gpt": {
+      "models": {
+        "gpt-6.1-sol": ["sol"],
+        "gpt-6-luna": ["luna"]
+      },
+      "defaults": {
+        "edit": ["gpt-6.1-sol", "high"],
+        "research": ["gpt-6-luna", "xhigh"]
+      }
+    }
+  }
+}

@@ -29,6 +29,10 @@ MAX_RESEARCH_JOBS 件まで。調査は Claude なら Read ツールのみ (相�
 モデルと effort は job_submit の model / effort で指定できる (省略時は engine と mode ごとの既定値。
 continue_from で同じエンジンなら前ジョブの値を引き継ぐ)。model は英数字で始まる英数字・- . _ の 1〜64 文字だけを
 受け付け、argv には固定の位置 (--model の値 / -c model_reasoning_effort の値) にだけ入れる。
+モデル表 (models.json。無ければ / 壊れていれば組み込み表。使うたびに読み直す) で model を解決する: 短縮名
+(例: opus、sol) は正確な ID に直し、別エンジンの既知の名前は model_wrong_engine で断り、表に無い ID はそのまま通す
+(新しいモデルへの即時対応)。既定の model / effort もモデル表の defaults に従う。model_list で一覧を返す。
+Claude が報告したモデル (modelUsage) が指定と違っても失敗にはせず、job_get に warnings: ["model_mismatch"] を付ける。
 job_submit の continue_from に終了済みジョブを指定すると、同じエンジンでセッションが記録されていれば
 そのセッションを再開し (claude --resume / codex exec resume)、別エンジンまたはセッションなしなら前ジョブの指示・
 レポート・変更ファイル一覧を新しいセッションの stdin 冒頭へ引き継ぐ (handoff)。再開に失敗したら resume_failed で
@@ -84,6 +88,8 @@ import workspace
 BASE_DIR = Path(__file__).resolve().parent
 JOBS_ROOT = BASE_DIR / ".jobs"
 SEED_DIR = BASE_DIR / "job_seed" / "dummy_project"
+# モデル表 (運用者がローカルで編集する。無ければ組み込み表 BUILTIN_MODELS。使うたびに読み直す)
+MODELS_FILE = BASE_DIR / "models.json"
 
 MAX_INSTRUCTION_CHARS = 8000
 APPROVAL_TTL_SEC = 30 * 60
@@ -271,6 +277,165 @@ DEFAULT_MODEL_EFFORT: Dict[Tuple[str, str], Tuple[str, str]] = {
 
 def default_model_effort(engine: str, task: str) -> Tuple[str, str]:
     return DEFAULT_MODEL_EFFORT.get((engine, task), DEFAULT_MODEL_EFFORT[(ENGINE_CLAUDE, TASK_EDIT)])
+
+
+# ---------------------------------------------------------------------------
+# モデル表 (models.json。無ければ / 壊れていれば組み込み表)。job_submit の model の短縮名 (エイリアス) の解決、
+# engine と mode ごとの既定値、model_list の一覧に使う。表に無いモデル ID も MODEL_RE に合えばそのまま通す
+# (新しいモデルへすぐ対応できるように)。ただし別エンジンの既知の名前は model_wrong_engine で断る。
+# ---------------------------------------------------------------------------
+MODELS_VERSION = 1
+MODELS_FILE_LIMIT = 256 * 1024
+MODELS_MAX_PER_ENGINE = 50
+MODEL_ALIASES_MAX = 10
+# engine -> {"models": {モデル ID: [短縮名, ...]}, "defaults": {mode: (model, effort)}}
+BUILTIN_MODELS: Dict[str, Dict[str, Any]] = {
+    ENGINE_CLAUDE: {
+        "models": {"claude-opus-5-5": ["opus"], "claude-fable-5-2": ["fable"], "claude-sonnet-5-5": ["sonnet"]},
+        "defaults": {TASK_EDIT: (CLAUDE_MODEL, CLAUDE_EFFORT),
+                     TASK_RESEARCH: (CLAUDE_RESEARCH_MODEL, CLAUDE_RESEARCH_EFFORT)},
+    },
+    ENGINE_GPT: {
+        "models": {"gpt-6.1-sol": ["sol"], "gpt-6-luna": ["luna"]},
+        "defaults": {TASK_EDIT: (CODEX_MODEL, CODEX_EFFORT),
+                     TASK_RESEARCH: (CODEX_RESEARCH_MODEL, CODEX_RESEARCH_EFFORT)},
+    },
+}
+
+
+class ModelsFileError(Exception):
+    """models.json の形式の誤り (メッセージは運用者向け。秘密は含めない)。"""
+
+
+def _parse_engine_models(engine: str, entry: Any) -> Dict[str, Any]:
+    """models.json の engines.<engine>。models / defaults は省略可 (省略時は組み込み表の値)。
+    defaults の model の短縮名の解決と他エンジンとの照合は parse_models() がまとめて行う。"""
+    where = f"engines.{engine}"
+    if not isinstance(entry, dict) or not set(entry) <= {"models", "defaults"}:
+        raise ModelsFileError(f'{where} must be an object with "models" and/or "defaults"')
+    builtin = BUILTIN_MODELS[engine]
+    models: Dict[str, List[str]] = {}
+    if "models" in entry:
+        raw = entry["models"]
+        if not isinstance(raw, dict) or not 1 <= len(raw) <= MODELS_MAX_PER_ENGINE:
+            raise ModelsFileError(f"{where}.models must be an object with 1-{MODELS_MAX_PER_ENGINE} "
+                                  '"<model id>": [<aliases>] entries')
+        seen: Dict[str, str] = {}
+        for model_id, aliases in raw.items():
+            if valid_model(model_id) is None:
+                raise ModelsFileError(f"{where}.models: {model_id!r} is not a valid model id "
+                                      "(letters, digits, '-', '.', '_'; 1-64 characters)")
+            if not isinstance(aliases, list) or len(aliases) > MODEL_ALIASES_MAX \
+                    or any(valid_model(a) is None for a in aliases):
+                raise ModelsFileError(f"{where}.models.{model_id}: aliases must be a list of up to "
+                                      f"{MODEL_ALIASES_MAX} names in the same format as model ids")
+            for name in (model_id, *aliases):
+                if name.lower() in seen:
+                    raise ModelsFileError(f"{where}.models: {name!r} is listed more than once "
+                                          "(names are compared without case)")
+                seen[name.lower()] = model_id
+            models[model_id] = list(aliases)
+    else:
+        models = copy.deepcopy(builtin["models"])
+    defaults: Dict[str, Tuple[str, str]] = dict(builtin["defaults"])
+    if "defaults" in entry:
+        raw = entry["defaults"]
+        if not isinstance(raw, dict) or not set(raw) <= set(TASKS):
+            raise ModelsFileError(f"{where}.defaults must be an object with keys from: {', '.join(TASKS)}")
+        for task, pair in raw.items():
+            if not isinstance(pair, list) or len(pair) != 2 or valid_model(pair[0]) is None \
+                    or valid_effort(pair[1]) is None:
+                raise ModelsFileError(f'{where}.defaults.{task} must be ["<model id or alias>", "<effort>"] '
+                                      f"(effort: {', '.join(EFFORTS)})")
+            defaults[task] = (pair[0], pair[1])
+    return {"models": models, "defaults": defaults}
+
+
+def parse_models(data: bytes) -> Dict[str, Dict[str, Any]]:
+    """models.json の内容 ({"version": 1, "engines": {...}}) を検査して表にする。書かれていないエンジンは組み込み表。
+    defaults の model は同じエンジンの短縮名なら ID に直し、別エンジンの名前なら誤りにする。"""
+    try:
+        doc = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ModelsFileError(f"not valid UTF-8 JSON ({exc})") from None
+    if not isinstance(doc, dict) or set(doc) != {"version", "engines"} or doc.get("version") != MODELS_VERSION \
+            or not isinstance(doc.get("engines"), dict):
+        raise ModelsFileError(f'must look like {{"version": {MODELS_VERSION}, "engines": {{"claude": ..., '
+                              f'"gpt": ...}}}}')
+    unknown = sorted(str(e) for e in doc["engines"] if e not in ENGINES)
+    if unknown:
+        raise ModelsFileError(f"unknown engine(s) {', '.join(unknown)} (use: {', '.join(ENGINES)})")
+    table = {engine: (_parse_engine_models(engine, doc["engines"][engine]) if engine in doc["engines"]
+                      else copy.deepcopy(BUILTIN_MODELS[engine])) for engine in ENGINES}
+    for engine, entry in table.items():
+        for task, (model, effort) in list(entry["defaults"].items()):
+            resolved, other = resolve_model(engine, model, table)
+            if other is not None or resolved is None:
+                raise ModelsFileError(f"engines.{engine}.defaults.{task}: {model!r} is a model of engine "
+                                      f"{other!r}")
+            entry["defaults"][task] = (resolved, effort)
+    return table
+
+
+def read_models(path: Path = MODELS_FILE) -> Tuple[Dict[str, Dict[str, Any]], Optional[str]]:
+    """(モデル表, 問題)。ファイルが無ければ (組み込み表, None)、読めない・壊れていれば (組み込み表, 問題の説明)。"""
+    path = Path(path)
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MODELS_FILE_LIMIT + 1)
+    except FileNotFoundError:
+        return copy.deepcopy(BUILTIN_MODELS), None
+    except OSError as exc:
+        return copy.deepcopy(BUILTIN_MODELS), f"could not be read ({type(exc).__name__})"
+    if len(data) > MODELS_FILE_LIMIT:
+        return copy.deepcopy(BUILTIN_MODELS), f"is larger than {MODELS_FILE_LIMIT // 1024} KB"
+    try:
+        return parse_models(data), None
+    except ModelsFileError as exc:
+        return copy.deepcopy(BUILTIN_MODELS), str(exc)
+
+
+def load_models(path: Path = MODELS_FILE) -> Dict[str, Dict[str, Any]]:
+    """モデル表 (呼び出しのたびに読み直す。再起動は不要)。壊れていれば警告をログに出して組み込み表を使う。"""
+    table, problem = read_models(path)
+    if problem:
+        _log(f"warning: {Path(path).name} {problem}; using the built-in model table")
+    return table
+
+
+def resolve_model(engine: str, name: Any, table: Mapping[str, Mapping[str, Any]]
+                  ) -> Tuple[Optional[str], Optional[str]]:
+    """job_submit の model を解決して (モデル ID, None) を返す。大文字小文字は区別しない。
+    * engine の短縮名または ID に一致 -> 表に書かれた正確な ID
+    * 別エンジンの短縮名または ID に一致 -> (その ID, そのエンジン)。呼び出し側は model_wrong_engine で断る
+    * どのエンジンにも無いが MODEL_RE に合う -> name をそのまま (新しいモデルへの即時対応)
+    * MODEL_RE に合わない -> (None, None)"""
+    if valid_model(name) is None:
+        return None, None
+    key = name.lower()
+    for eng in (engine, *(e for e in table if e != engine)):
+        models = (table.get(eng) or {}).get("models") or {}
+        for model_id, aliases in models.items():
+            if key == model_id.lower() or any(key == str(a).lower() for a in aliases):
+                return model_id, (None if eng == engine else eng)
+    return name, None
+
+
+def table_defaults(table: Mapping[str, Mapping[str, Any]], engine: str, task: str) -> Tuple[str, str]:
+    """モデル表の engine / mode の既定 (model, effort)。表に無い・不正なら組み込みの既定値。"""
+    pair = ((table.get(engine) or {}).get("defaults") or {}).get(task)
+    if isinstance(pair, (list, tuple)) and len(pair) == 2 and valid_model(pair[0]) and valid_effort(pair[1]):
+        return pair[0], pair[1]
+    return default_model_effort(engine, task)
+
+
+def model_reported(model: str, models_used: Sequence[Any]) -> bool:
+    """CLI が報告したモデル (modelUsage のキー) のどれかが model と一致するか。日付付きの版
+    (例: <model>-20261101) と、末尾の [1m] のような変種表記だけを同じモデルとみなす (大文字小文字は区別しない)。"""
+    pattern = re.escape(str(model)) + r"(-\d{8})?(\[\w+\])?"
+    return any(re.fullmatch(pattern, str(used), re.I) for used in models_used)
+
+
 # 子プロセスへ渡す環境変数は許可リストのみ (claude.ai / ChatGPT ログインの維持に必要な範囲)。
 CHILD_ENV_ALLOWLIST = (
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP",
@@ -1292,9 +1457,22 @@ JOB_WAIT_TOOL: Dict[str, Any] = {
     },
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 }
-# JobManager.call_tool が受け付けるジョブ系ツール名 (job_wait は直接編集モードのときだけ有効)。
+# model_list (直接編集モードのみ。job_tools(True) が job_wait の後ろに加える)
+MODEL_LIST_TOOL: Dict[str, Any] = {
+    "name": "model_list",
+    "title": "List worker models",
+    "description": (
+        "List the worker models known to the bridge for each enabled engine: model ids with their short aliases "
+        "(for example 'opus'), and the default model / effort for each mode (edit / research). Pass an alias or "
+        "a model id as job_submit's model. Model ids that are not listed (for example a newly released model) are "
+        "also accepted as they are; a name listed under another engine is refused (model_wrong_engine)."
+    ),
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+}
+# JobManager.call_tool が受け付けるジョブ系ツール名 (job_wait / model_list は直接編集モードのときだけ有効)。
 # action_list / action_run (actions.ACTION_TOOL_NAMES) は JobManager.call_action_tool が受け付ける。
-ALL_JOB_TOOL_NAMES = frozenset(JOB_TOOL_NAMES | {"job_wait"})
+ALL_JOB_TOOL_NAMES = frozenset(JOB_TOOL_NAMES | {"job_wait", "model_list"})
 # ツールごとの (必須, 任意) 引数。job_submit の engine / mode / continue_from は設定に応じて JobManager が加える。
 _TOOL_ARGS: Dict[str, Tuple[frozenset, frozenset]] = {
     tool["name"]: (frozenset(tool["inputSchema"].get("required", ())),
@@ -1313,24 +1491,26 @@ ENGINE_PROPERTY: Dict[str, Any] = {
 }
 
 
-def describe_defaults(gpt: bool = False) -> str:
-    """engine / mode ごとの既定の model / effort (ツールや initialize の説明文用)。"""
-    parts = [f"claude edit {CLAUDE_MODEL} / {CLAUDE_EFFORT}",
-             f"claude research {CLAUDE_RESEARCH_MODEL} / {CLAUDE_RESEARCH_EFFORT}"]
-    if gpt:
-        parts.append(f"gpt edit {CODEX_MODEL} / {CODEX_EFFORT}, gpt research {CODEX_RESEARCH_MODEL} / {CODEX_RESEARCH_EFFORT}")
-    return ", ".join(parts)
+def describe_defaults(gpt: bool = False, table: Optional[Mapping[str, Mapping[str, Any]]] = None) -> str:
+    """engine / mode ごとの既定の model / effort (ツールや initialize の説明文用)。table を渡せばその既定値
+    (models.json を読んだ表)、省略時は組み込み表。"""
+    source = BUILTIN_MODELS if table is None else table
+    engines = (ENGINE_CLAUDE, ENGINE_GPT) if gpt else (ENGINE_CLAUDE,)
+    return ", ".join(f"{engine} {task} {' / '.join(table_defaults(source, engine, task))}"
+                     for engine in engines for task in TASKS)
 
 
-def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False) -> List[Dict[str, Any]]:
+def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False,
+              table: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[Dict[str, Any]]:
     """tools/list 用。直接編集モードでは説明文を差し替えて job_submit に mode / continue_from / model / effort を
-    加え、GPT 有効時は engine を加える。ダミーモードで GPT なしなら JOB_TOOLS そのもの (従来どおり)。"""
+    加え、job_wait と model_list を加える。GPT 有効時は engine を加える。ダミーモードで GPT なしなら JOB_TOOLS
+    そのもの (従来どおり)。table (モデル表) は説明文の既定値に使う (省略時は組み込み表)。"""
     if not direct and not gpt:
         return JOB_TOOLS
     tools = copy.deepcopy(JOB_TOOLS)
     submit, get, cancel, _listing = tools
     props = submit["inputSchema"]["properties"]
-    defaults = describe_defaults(gpt)
+    defaults = describe_defaults(gpt, table)
     if direct:
         submit["description"] = (
             "Submit an instruction (1-8000 characters) for the workspace folder on the bridge host. It starts "
@@ -1350,7 +1530,9 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False) -> 
             f"the reasoning effort (defaults: {defaults}; with continue_from on the same engine, the previous job's "
             "model / effort). Switch them flexibly: when the user names a different model, pass it as model; "
             "otherwise match them to the task (a lighter model or lower effort for simple tasks, a stronger model "
-            f"or higher effort for hard ones). timeout_min sets this job's time limit (1-{TIMEOUT_MIN_MAX} minutes; default "
+            "or higher effort for hard ones). model takes a model id or a short alias such as 'opus' (model_list "
+            "shows them); unlisted model ids are passed through as they are. "
+            f"timeout_min sets this job's time limit (1-{TIMEOUT_MIN_MAX} minutes; default "
             f"{RUN_TIMEOUT_SEC // 60}; not inherited by continue_from). Use job_wait to wait for jobs to finish."
         )
         props["instruction"]["description"] = ("What to change in the workspace (with mode 'research': what to "
@@ -1425,9 +1607,12 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False) -> 
         props["model"] = {
             "type": "string", "minLength": 1, "maxLength": 64, "pattern": MODEL_PATTERN,
             "description": (
-                "Model for the worker (letters, digits, '-', '.', '_'; starts with a letter or digit). "
-                f"Defaults: {defaults}. With continue_from on the same engine: the previous job's model. "
-                "If the user asks for a specific model, pass that name here; otherwise choose by task weight."
+                "Model for the worker: a model id or a short alias such as 'opus' (case-insensitive; model_list "
+                "lists them). A model id that is not listed (letters, digits, '-', '.', '_'; starts with a letter "
+                "or digit) is passed through as is, so newly released models work; a name listed under another "
+                f"engine is refused (model_wrong_engine). Defaults: {defaults}. With continue_from on the same "
+                "engine: the previous job's model. If the user asks for a specific model, pass that name here; "
+                "otherwise choose by task weight."
             ),
         }
         props["effort"] = {
@@ -1444,6 +1629,7 @@ def job_tools(direct: bool, gpt: bool = False, gpt_auto_start: bool = False) -> 
                             f"{RUN_TIMEOUT_SEC // 60}). Not inherited by continue_from."),
         }
         tools.append(copy.deepcopy(JOB_WAIT_TOOL))
+        tools.append(copy.deepcopy(MODEL_LIST_TOOL))
     return tools
 
 _BAD_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -1525,7 +1711,8 @@ class JobManager:
                  poll_interval: float = POLL_INTERVAL_SEC, max_stored: int = MAX_STORED_JOBS,
                  workspace_root: Optional[Path] = None, gpt_launcher: Any = None,
                  gpt_auto_start: bool = False, max_edit_jobs: int = MAX_EDIT_JOBS,
-                 max_research_jobs: int = MAX_RESEARCH_JOBS, actions_path: Path = actions.ACTIONS_FILE) -> None:
+                 max_research_jobs: int = MAX_RESEARCH_JOBS, actions_path: Path = actions.ACTIONS_FILE,
+                 models_path: Path = MODELS_FILE) -> None:
         self.launcher = launcher
         # GPT (Codex) のサンドボックスは作業フォルダ外の読み取りを防がない (実測: 他のドライブや ~/.codex・~/.claude も読める)。
         # そのため直接編集モードでも、GPT のジョブは既定で運用者のローカル承認 (job_admin.py) を必須にする。
@@ -1549,6 +1736,8 @@ class JobManager:
                                             TASK_ACTION: MAX_ACTION_JOBS}
         # 外部ソフト連携の定義 (actions.json。運用者が action_admin.py で登録する。MCP からは変更できない)
         self.actions_path = Path(actions_path)
+        # モデル表 (models.json。運用者がローカルで編集する。使うたびに読み直す。無ければ組み込み表)
+        self.models_path = Path(models_path)
         self._lock = threading.RLock()
         self._done = threading.Condition(self._lock)  # ジョブが終端になるたびに通知する (job_wait 用)
         self._waiters = 0                             # 待機中の job_wait の数
@@ -1655,10 +1844,12 @@ class JobManager:
     def tool_arguments(self, name: str) -> Optional[Tuple[frozenset, frozenset]]:
         """ツールの (必須, 任意) 引数。job_submit の任意引数は設定で決まる
         (engine は GPT 有効時、mode / continue_from / model / effort / timeout_min は直接編集モードのときだけ)。
-        job_get の detail と job_wait は直接編集モードのときだけ。"""
+        job_get の detail と job_wait / model_list は直接編集モードのときだけ。"""
         direct = self.workspace_root is not None
         if name == "job_wait":
             return (frozenset({"job_ids"}), frozenset({"timeout_sec"})) if direct else None
+        if name == "model_list":
+            return (frozenset(), frozenset()) if direct else None
         spec = _TOOL_ARGS.get(name)
         if spec is None:
             return None
@@ -1700,6 +1891,8 @@ class JobManager:
                                arguments.get("timeout_min"))
         if name == "job_wait":
             return self.wait(arguments["job_ids"], arguments.get("timeout_sec", WAIT_DEFAULT_SEC))
+        if name == "model_list":
+            return self.list_models()
         if name == "job_list":
             return self.list_jobs(arguments.get("state", "all"), arguments.get("limit", LIST_DEFAULT_LIMIT))
         job_id = arguments["job_id"]
@@ -1741,7 +1934,9 @@ class JobManager:
         engine 省略時: continue_from があれば前ジョブと同じ (action ジョブなら claude)、mode="research" なら gpt
         (GPT 無効なら claude)、それ以外は claude。mode 省略時: continue_from があれば前ジョブと同じ (action ジョブ
         なら edit)、それ以外は edit。model / effort 省略時: continue_from で同じエンジンなら前ジョブと同じ、それ以外は
-        engine と mode の既定値。timeout_min 省略時は self.run_timeout (continue_from でも引き継がない)。
+        engine と mode の既定値 (モデル表 models.json の defaults)。timeout_min 省略時は self.run_timeout
+        (continue_from でも引き継がない)。model はモデル表で解決する (resolve_model: 短縮名 -> ID、別エンジンの名前は
+        model_wrong_engine、表に無い ID はそのまま)。job.json の model は解決後の ID。
         continue_from のジョブが未終了なら予約実行 (wait_for) として受け付け、継続方法は解放時に決める。"""
         data = _validate_instruction(instruction)
         direct = self.workspace_root is not None
@@ -1769,6 +1964,7 @@ class JobManager:
                     or not 1 <= timeout_min <= TIMEOUT_MIN_MAX:
                 raise _invalid(f"timeout_min must be an integer 1-{TIMEOUT_MIN_MAX}")
         timeout_sec = timeout_min * 60 if timeout_min is not None else self.run_timeout
+        table = load_models(self.models_path)  # 毎回読み直す (models.json の変更に再起動なしで追従する)
         with self._lock:
             prev: Optional[Dict[str, Any]] = None
             wait_for: Optional[str] = None
@@ -1798,9 +1994,22 @@ class JobManager:
                 task = mode
             else:
                 task = TASK_EDIT if prev is None or prev_is_action else _task_of(prev)
-            # model / effort: 指定がなければ、同じエンジンの継続は前ジョブの値、それ以外は既定値
-            default_model, default_effort = default_model_effort(engine, task)
+            # model / effort: 指定がなければ、同じエンジンの継続は前ジョブの値、それ以外はモデル表の既定値。
+            # 指定があればモデル表で解決する (短縮名 -> ID。別エンジンの既知の名前は断る。表に無い ID はそのまま)
+            default_model, default_effort = table_defaults(table, engine, task)
             same_engine = prev is not None and not prev_is_action and prev_engine == engine
+            if model is not None:
+                resolved, other = resolve_model(engine, model, table)
+                if other is not None:
+                    enabled = "" if other in self.launchers else " (not enabled on this bridge)"
+                    return _tool_result({
+                        "error": "model_wrong_engine",
+                        "message": (f"'{model}' is {resolved}, a model of engine '{other}'{enabled}, not of engine "
+                                    f"'{engine}'. Pick a {engine} model (see model_list)"
+                                    + ("." if enabled else f", or pass engine='{other}'.")),
+                        "model": model, "engine": engine, "model_engine": other,
+                    }, is_error=True)
+                model = resolved
             if model is None:
                 model = (valid_model(prev.get("model")) if prev is not None and same_engine else None) \
                     or default_model
@@ -2031,6 +2240,27 @@ class JobManager:
         elif not done:
             payload["message"] = "Not all jobs have finished yet. Call job_wait again to keep waiting."
         return _tool_result(payload)
+
+    def list_models(self) -> Dict[str, Any]:
+        """model_list (直接編集モードのみ)。有効なエンジンごとの既定値と、モデル ID・短縮名の一覧。
+        モデル表 (models.json) は呼び出しのたびに読み直す。"""
+        if self.workspace_root is None:
+            raise _invalid("model_list is only available when the bridge edits a workspace folder")
+        table = load_models(self.models_path)
+        engines: Dict[str, Any] = {}
+        for engine in ENGINES:
+            if engine not in self.launchers:
+                continue
+            models = (table.get(engine) or {}).get("models") or {}
+            engines[engine] = {
+                "defaults": {task: dict(zip(("model", "effort"), table_defaults(table, engine, task)))
+                             for task in TASKS},
+                "models": [{"id": model_id, "aliases": list(aliases)} for model_id, aliases in models.items()],
+            }
+        return _tool_result({
+            "engines": engines,
+            "note": "Pass any alias or model id to job_submit(model=...). Unlisted new model IDs are also accepted.",
+        })
 
     # --- 外部ソフト連携 (actions.json のアクション) ---------------------------------
 
@@ -2449,6 +2679,9 @@ class JobManager:
             return out
         out["finished_at"] = iso(rec.get("finished_at"))
         out["exit_code"] = rec.get("exit_code")
+        warnings = rec.get("warnings")
+        if isinstance(warnings, list) and warnings:  # 例: model_mismatch (ジョブ自体は成功のまま)
+            out["warnings"] = [str(w) for w in warnings]
         if rec.get("reason") == "parent_failed":
             out["parent_state"] = rec.get("parent_state")
             out["parent_reason"] = rec.get("parent_reason")
@@ -2796,9 +3029,13 @@ class JobManager:
                     reason = "cli_output_invalid"
                 elif report.get("is_error"):
                     reason = "cli_reported_error"
-                elif engine == ENGINE_CLAUDE and report.get("models_used") and not any(
-                        str(model).lower() in str(m).lower() for m in report["models_used"]):
-                    reason = "model_mismatch"  # 指定 (または既定) のモデルが使われていない
+            # 指定 (または既定) のモデルが CLI の報告 (modelUsage) に無い: ジョブは失敗にせず警告だけを付ける
+            # (一致は model_reported() の厳密な比較。日付付きの版・[1m] などの変種表記は同じモデルとみなす)
+            if engine == ENGINE_CLAUDE and report is not None and report.get("models_used") \
+                    and not model_reported(model, report["models_used"]):
+                fields["warnings"] = ["model_mismatch"]
+                _log(f"job {job_id}: warning: model_mismatch (requested {model}; the CLI reported "
+                     f"{', '.join(str(m) for m in report['models_used'])})")
             out_sid = valid_session_id(fields.get("_session_id"))
             if resume and reason not in _STOP_REASONS:
                 # 再開できなかった (エラーで終わり、要求したセッションを報告していない) ときは resume_failed。

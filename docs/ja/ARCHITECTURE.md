@@ -86,7 +86,7 @@ SSE なし）で、バッチリクエストは拒否します。ツールの結�
 | --- | --- | --- |
 | （なし） | 読み取りのみ | `read_sample` |
 | `MCP_JOBS_ENABLED=1` のみ | ダミープロジェクトのジョブ（検証用） | `read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`。すべてのジョブに `job_admin.py approve` が必要 |
-| `MCP_WORKSPACE_ROOT=<folder>` | **直接編集モード**（通常の利用） | 全 11 ツール：`read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`、`job_wait`、`workspace_list`、`workspace_read`、`workspace_search`、`action_list`、`action_run` |
+| `MCP_WORKSPACE_ROOT=<folder>` | **直接編集モード**（通常の利用） | 全 12 ツール：`read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`、`job_wait`、`workspace_list`、`workspace_read`、`workspace_search`、`action_list`、`action_run`、`model_list` |
 
 `MCP_GPT_ENABLED=1` で `engine` 引数が加わります。直接編集モードでは、Claude のジョブとアクションのジョブは自動で
 開始します。GPT のジョブが自動で開始するのは `MCP_GPT_AUTO_START=1` のときだけで、それ以外は最大 30 分間
@@ -131,11 +131,15 @@ stateDiagram-v2
 | 分類 | コード |
 | --- | --- |
 | ゲートウェイによる停止 | `cancelled`、`timeout`、`output_limit`（stdout + stderr で 2 MB）、`gateway_shutdown`、`gateway_restarted`、`gpt_usage_limit` |
-| ワーカーの結果 | `cli_failed`、`cli_output_invalid`、`cli_reported_error`、`model_mismatch`、`resume_failed`、`launch_failed`、`cli_changed` |
+| ワーカーの結果 | `cli_failed`、`cli_output_invalid`、`cli_reported_error`、`resume_failed`、`launch_failed`、`cli_changed` |
 | 予約 | `parent_failed`、`handoff_unavailable`、`approval_timeout` |
 | 実行後の安全チェック | `base_modified`、`files_written_outside_work`、`unsafe_work_tree`、`report_unavailable`、`diff_unavailable` |
 | 作業フォルダ | `workspace_unavailable`、`workspace_unsafe`、`workspace_too_large`、`workspace_error` |
 | アクション | `action_invalid`、`action_mismatch`、`input_mismatch`、`input_unavailable`、`action_invalid_input`、`output_unavailable` |
+
+警告（ジョブの状態は変えず、ある場合だけ `job_get` に `warnings` を出す）：`model_mismatch` — Claude が報告した
+モデル（`modelUsage`）に指定のモデルが無い。一致とみなすのは、指定の ID そのものか、その後ろに `-YYYYMMDD` の日付や
+`[1m]` のような `[変種]` が付いたものだけです（大文字小文字は区別しない）。
 
 起動時に見つかった未完了のジョブは `failed` / `gateway_restarted` になり、自動で再開されることはありません。
 `.jobs\` には新しい順に 50 件のジョブフォルダを保持し、それより古い終了済みのものは自動で削除します。
@@ -156,8 +160,8 @@ stateDiagram-v2
 | `instruction` | 1〜8000 文字。タブ・改行以外の制御文字は不可 | 必須 |
 | `mode` | `edit` / `research` | `edit`。`continue_from` 指定時は親ジョブの mode |
 | `engine` | `claude` / `gpt`（`MCP_GPT_ENABLED=1` のときのみ） | `continue_from` 指定時は親のエンジン。GPT 有効時の `research` は `gpt`。それ以外は `claude` |
-| `model` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` | 4.6 を参照。同じエンジンでの継続は親の値を引き継ぐ |
-| `effort` | `low` / `medium` / `high` / `xhigh` / `max` | 4.6 を参照。同じエンジンでの継続は親の値を引き継ぐ |
+| `model` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`。モデル ID または短縮名（モデル表で解決。4.7） | 4.7 を参照。同じエンジンでの継続は親の値を引き継ぐ |
+| `effort` | `low` / `medium` / `high` / `xhigh` / `max` | 4.7 を参照。同じエンジンでの継続は親の値を引き継ぐ |
 | `continue_from` | 32 桁の 16 進ジョブ ID | — |
 | `timeout_min` | 1〜60 | 20（引き継がない） |
 
@@ -171,6 +175,8 @@ stateDiagram-v2
   **全文:** レポート全体（32,000 文字）、全変更ファイル、diff（64,000 文字）、スキップ一覧。
 - `job_list(state="all"|"active", limit 1..50、既定 20)` は、ジョブ（新しい順）と枠の使用状況を返します。
 - `job_cancel(job_id)` は、待機中・予約中のジョブを取り消すか、実行中のジョブのプロセスツリー全体を終了させます。
+- `model_list()`（引数なし）は、有効なエンジンごとに mode 別の既定の model / effort と、モデル ID と短縮名の一覧を
+  返します（4.7）。
 
 ### 4.5 継続：resume・handoff・予約
 
@@ -213,7 +219,7 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
       [<thread_id>] -
 ```
 
-既定値：
+組み込みの既定値（`models.json` で変更可。4.7）：
 
 | エンジン / mode | モデル | effort |
 | --- | --- | --- |
@@ -236,6 +242,26 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
   `DISABLE_AUTOUPDATER=1` を加えます。`MCP_*` や秘密らしい名前（`API_KEY`、`TOKEN`、`SECRET`、`PASSWORD`、
   `CREDENTIAL`）は除去します。
 - `model` / `effort` / セッション ID は検証したうえで、argv の固定されたオプション値の位置にだけ入れます。
+
+### 4.7 モデル表（`models.json`）と `model_list`
+
+ブリッジのフォルダの `models.json`（`models.example.json` をコピーして作成。git 管理外。MCP からは書き換えできない）は
+`job_submit` / `model_list` のたびに読み直します（再起動不要）。無ければ組み込み表を使います（`claude`：
+`claude-opus-5-5` `opus`、`claude-fable-5-2` `fable`、`claude-sonnet-5-5` `sonnet`。`gpt`：`gpt-6.1-sol` `sol`、
+`gpt-6-luna` `luna`。既定値は 4.6）。読めない・形式が正しくない場合は警告をログに出し、組み込み表を使います。
+
+```json
+{"version": 1, "engines": {"claude": {"models": {"<モデル ID>": ["<短縮名>", ...]},
+                                      "defaults": {"edit": ["<ID または短縮名>", "<effort>"], "research": [...]}},
+                           "gpt": {...}}}
+```
+
+書かなかったエンジン・`models`・`defaults` の項目は組み込み表の値のままです。ID と短縮名は `model` と同じ形式で、
+エンジンごとに 50 モデル、1 モデルにつき短縮名 10 個まで、エンジン内で重複不可（大文字小文字は区別しない）。
+
+`job_submit(model=...)` は大文字小文字を区別せずに解決します：ジョブのエンジンの ID・短縮名 → その正確な ID
+（`job.json` に保存し、`job_get` に表示）。もう一方のエンジンの ID・短縮名 → `error: "model_wrong_engine"`（ジョブは
+作らない）。それ以外で形式に合うもの → そのまま通す（新しいモデルにすぐ対応できる）。
 
 ## 5. 作業フォルダ用ツールと除外規則
 

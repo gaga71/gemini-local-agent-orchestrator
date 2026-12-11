@@ -332,7 +332,7 @@ def check_tools(ws: Path, outside: Path) -> None:
 def check_direct_jobs(tmp: Path, launcher: jobs.SubprocessLauncher, managers: List[jobs.JobManager]) -> None:
     def new_manager(name: str, ws: Path, start: bool = True, worker: Any = None) -> jobs.JobManager:
         jm = jobs.JobManager(worker or launcher, root=tmp / name, poll_interval=0.05,
-                             workspace_root=workspace.check_root(str(ws)))
+                             workspace_root=workspace.check_root(str(ws)), models_path=tmp / "models-absent.json")
         jm.prepare()
         managers.append(jm)
         if start:
@@ -469,19 +469,19 @@ def check_http(tmp: Path, ws: Path, managers: List[jobs.JobManager]) -> None:
                                       "params": {"name": "workspace_list", "arguments": {}}}, ps._mcp_methods(dummy))
     dummy_unknown = []
     for name, arguments in (("job_wait", {"job_ids": ["0" * 32]}), ("action_list", {}),
-                            ("action_run", {"name": "x"})):
+                            ("action_run", {"name": "x"}), ("model_list", {})):
         _, p = core.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                     "params": {"name": name, "arguments": arguments}}, ps._mcp_methods(dummy))
         dummy_unknown.append((p or {}).get("error", {}).get("code") == core.INVALID_PARAMS)
     check("dummy-mode jobs: tools = read_sample + job_submit / job_get / job_cancel / job_list (JOB_TOOLS as is), "
-          "workspace_* / job_wait / action_* are unknown tools",
+          "workspace_* / job_wait / action_* / model_list are unknown tools",
           names == ["read_sample", "job_submit", "job_get", "job_cancel", "job_list"]
           and jobs.job_tools(False) is jobs.JOB_TOOLS
           and (payload or {}).get("error", {}).get("code") == core.INVALID_PARAMS and all(dummy_unknown),
           (names, dummy_unknown))
 
     jm = jobs.JobManager(NeverLauncher(), root=tmp / "http-jobs", poll_interval=0.05,
-                         workspace_root=Path(cfg.workspace_root))
+                         workspace_root=Path(cfg.workspace_root), models_path=tmp / "models-absent.json")
     jm.prepare()
     managers.append(jm)
     app = ps.create_app(cfg, access_log=False, job_manager=jm)
@@ -514,11 +514,11 @@ def check_http(tmp: Path, ws: Path, managers: List[jobs.JobManager]) -> None:
     tools = rpc("tools/list").get("result", {}).get("tools", [])
     names = [t.get("name") for t in tools]
     submit_tool = next((t for t in tools if t.get("name") == "job_submit"), {})
-    check("direct mode tools/list (fixed order): read_sample + job tools (incl. job_list / job_wait) + "
-          "workspace_list / workspace_read / workspace_search + action_list / action_run",
+    check("direct mode tools/list (fixed order, 12 tools): read_sample + job tools (incl. job_list / job_wait) + "
+          "workspace_list / workspace_read / workspace_search + action_list / action_run + model_list",
           names == ["read_sample", "job_submit", "job_get", "job_cancel", "job_list", "job_wait", "workspace_list",
-                    "workspace_read", "workspace_search", "action_list", "action_run"]
-          and names == list(ps.DIRECT_TOOL_ORDER), names)
+                    "workspace_read", "workspace_search", "action_list", "action_run", "model_list"]
+          and names == list(ps.DIRECT_TOOL_ORDER) and len(names) == 12, names)
     check("job_submit description: no additional PC approval, direct edit, no rollback (destructiveHint)",
           "no additional approval" in submit_tool.get("description", "")
           and "no rollback" in submit_tool.get("description", "")
@@ -528,10 +528,24 @@ def check_http(tmp: Path, ws: Path, managers: List[jobs.JobManager]) -> None:
                               "clientInfo": {"name": "selftest", "version": "0"}}).get("result", {})
     instructions = init.get("instructions", "")
     check("initialize instructions describe direct editing without additional approval and ask to switch "
-          "model / effort flexibly (serverInfo.name gemini-local-agent-orchestrator)",
+          "model / effort flexibly; they mention model_list / aliases and show the defaults (serverInfo.name "
+          "gemini-local-agent-orchestrator)",
           "no additional approval" in instructions and "workspace" in instructions
           and "model the user names" in instructions and "simple tasks" in instructions
+          and "model_list" in instructions and "alias" in instructions
+          and "defaults: " + jobs.describe_defaults(False) in instructions and "{model_defaults}" not in instructions
           and (init.get("serverInfo") or {}).get("name") == "gemini-local-agent-orchestrator", instructions)
+    _, body = call("model_list", {})
+    data, _ = call("model_list", {"engine": "claude"})
+    check("model_list over authenticated /mcp: claude defaults / models (GPT disabled -> claude only); extra "
+          "arguments -> INVALID_PARAMS",
+          list(body.get("engines") or {}) == ["claude"]
+          and ((body.get("engines") or {}).get("claude") or {}).get("defaults", {}).get("edit")
+          == {"model": "claude-opus-5-5", "effort": "xhigh"}
+          and {"id": "claude-opus-5-5", "aliases": ["opus"]}
+          in (((body.get("engines") or {}).get("claude") or {}).get("models") or [])
+          and "Unlisted new model IDs" in str(body.get("note"))
+          and data.get("error", {}).get("code") == core.INVALID_PARAMS, (body, data))
     r = c.get("/.well-known/oauth-protected-resource/mcp", base_url=base)
     pr_md = r.get_json(silent=True) or {}
     check("protected resource metadata mentions direct edit without PC-side approval (resource_name "

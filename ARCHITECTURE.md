@@ -84,7 +84,7 @@ are rejected. Tool results are JSON text in `content[0].text` with `isError` set
 | --- | --- | --- |
 | (none) | read-only | `read_sample` |
 | `MCP_JOBS_ENABLED=1` only | dummy-project jobs (verification) | `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`; every job needs `job_admin.py approve` |
-| `MCP_WORKSPACE_ROOT=<folder>` | **direct-edit mode** (normal use) | all 11 tools: `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`, `job_wait`, `workspace_list`, `workspace_read`, `workspace_search`, `action_list`, `action_run` |
+| `MCP_WORKSPACE_ROOT=<folder>` | **direct-edit mode** (normal use) | all 12 tools: `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`, `job_wait`, `workspace_list`, `workspace_read`, `workspace_search`, `action_list`, `action_run`, `model_list` |
 
 `MCP_GPT_ENABLED=1` adds the `engine` argument. In direct-edit mode, Claude jobs and action jobs start automatically;
 GPT jobs start automatically only with `MCP_GPT_AUTO_START=1`, otherwise they wait up to 30 minutes for
@@ -129,11 +129,15 @@ Terminal states: `succeeded`, `failed`, `cancelled`, `expired`, `rejected`. Comm
 | Group | Codes |
 | --- | --- |
 | Stopped by the gateway | `cancelled`, `timeout`, `output_limit` (2 MB stdout+stderr), `gateway_shutdown`, `gateway_restarted`, `gpt_usage_limit` |
-| Worker result | `cli_failed`, `cli_output_invalid`, `cli_reported_error`, `model_mismatch`, `resume_failed`, `launch_failed`, `cli_changed` |
+| Worker result | `cli_failed`, `cli_output_invalid`, `cli_reported_error`, `resume_failed`, `launch_failed`, `cli_changed` |
 | Scheduling | `parent_failed`, `handoff_unavailable`, `approval_timeout` |
 | Post-run safety checks | `base_modified`, `files_written_outside_work`, `unsafe_work_tree`, `report_unavailable`, `diff_unavailable` |
 | Workspace | `workspace_unavailable`, `workspace_unsafe`, `workspace_too_large`, `workspace_error` |
 | Actions | `action_invalid`, `action_mismatch`, `input_mismatch`, `input_unavailable`, `action_invalid_input`, `output_unavailable` |
+
+Warnings (the job keeps its state; `job_get` shows `warnings` only when there are any): `model_mismatch` — none of the
+models Claude reported (`modelUsage`) is the requested one. A report counts as a match only if it equals the requested
+id, optionally followed by a `-YYYYMMDD` date and / or a `[variant]` suffix such as `[1m]` (case-insensitive).
 
 Unfinished jobs found at startup are marked `failed` / `gateway_restarted` and are never resumed automatically.
 The newest 50 job folders are kept in `.jobs\`; older finished ones are deleted automatically.
@@ -154,8 +158,8 @@ The newest 50 job folders are kept in `.jobs\`; older finished ones are deleted 
 | `instruction` | 1–8000 characters, no control characters except tab / newline | required |
 | `mode` | `edit` / `research` | `edit`; with `continue_from`, the parent's mode |
 | `engine` | `claude` / `gpt` (only with `MCP_GPT_ENABLED=1`) | parent's engine with `continue_from`; `gpt` for `research` when GPT is enabled; otherwise `claude` |
-| `model` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` | see 4.6; same engine continuation keeps the parent's |
-| `effort` | `low` / `medium` / `high` / `xhigh` / `max` | see 4.6; same engine continuation keeps the parent's |
+| `model` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`; a model id or an alias, resolved with the model table (4.7) | see 4.7; same engine continuation keeps the parent's |
+| `effort` | `low` / `medium` / `high` / `xhigh` / `max` | see 4.7; same engine continuation keeps the parent's |
 | `continue_from` | 32-hex job ID | — |
 | `timeout_min` | 1–60 | 20 (never inherited) |
 
@@ -169,6 +173,8 @@ Other job tools:
   **Full:** whole report (32,000 chars), all changes, diff (64,000 chars), skipped list.
 - `job_list(state="all"|"active", limit 1..50, default 20)` returns jobs (newest first) and slot usage.
 - `job_cancel(job_id)` cancels pending / scheduled jobs or terminates a running job's whole process tree.
+- `model_list()` (no arguments) returns, per enabled engine, the default model / effort for each mode and the model
+  ids with their aliases (see 4.7).
 
 ### 4.5 Continuation: resume, handoff, scheduling
 
@@ -210,7 +216,7 @@ codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --
       [<thread_id>] -
 ```
 
-Defaults:
+Built-in defaults (overridable in `models.json`, 4.7):
 
 | Engine / mode | Model | Effort |
 | --- | --- | --- |
@@ -233,6 +239,26 @@ Launch details common to both:
   `DISABLE_AUTOUPDATER=1`; any `MCP_*` or secret-looking name (`API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
   `CREDENTIAL`) is removed.
 - `model` / `effort` / session IDs are validated and only ever placed in fixed option-value positions in argv.
+
+### 4.7 Model table (`models.json`) and `model_list`
+
+`models.json` in the bridge folder (copy `models.example.json`; gitignored; not writable through MCP) is re-read on
+every `job_submit` / `model_list` (no restart). Without it the built-in table is used (`claude`: `claude-opus-5-5`
+`opus`, `claude-fable-5-2` `fable`, `claude-sonnet-5-5` `sonnet`; `gpt`: `gpt-6.1-sol` `sol`, `gpt-6-luna` `luna`; the
+defaults in 4.6). If the file is unreadable or invalid, a warning is logged and the built-in table is used.
+
+```json
+{"version": 1, "engines": {"claude": {"models": {"<model id>": ["<alias>", ...]},
+                                      "defaults": {"edit": ["<id or alias>", "<effort>"], "research": [...]}},
+                           "gpt": {...}}}
+```
+
+An engine, `models` or a `defaults` entry left out keeps the built-in one. Ids and aliases use the `model` format, at
+most 50 models per engine and 10 aliases per model, and must be unique within an engine (case-insensitive).
+
+`job_submit(model=...)` is resolved case-insensitively: an id or alias of the job's engine → that exact id (stored in
+`job.json` and shown by `job_get`); an id or alias of the other engine → `error: "model_wrong_engine"` (nothing is
+created); anything else that matches the format → passed through unchanged, so newly released models work at once.
 
 ## 5. Workspace tools and exclusions
 

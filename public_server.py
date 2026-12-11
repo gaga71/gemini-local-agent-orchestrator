@@ -24,6 +24,7 @@
   (同じエンジンならセッション再開、別エンジンなら引き継ぎ) し、model / effort でモデルと effort を選べる。
   未終了のジョブへの continue_from は予約実行になる。job_wait で終了を待て、job_get は既定で要約を返す。
   action_list / action_run で、運用者が actions.json に登録した外部ソフト (CLI / ローカル HTTP) を実行できる。
+  model_list はモデル表 (models.json。無ければ組み込み表) のモデル ID・短縮名・既定値を返す。
 * MCP_GPT_ENABLED=1 (ジョブ有効時のみ) で job_submit に engine を加え、"gpt" なら Codex CLI (GPT) が動く
   (編集は workspace-write サンドボックス、調査は読み取り専用サンドボックス + Web 検索)。
 * MCP_LOG_FILE を設定すると、標準エラー (アクセスログ・ジョブのログ) をそのファイルへ UTF-8 で追記する
@@ -127,7 +128,7 @@ WAITRESS_THREADS = 16                  # job_wait (最大 45 秒待つ) が他�
 # 直接編集モードの tools/list の並び (固定)
 DIRECT_TOOL_ORDER: Tuple[str, ...] = (
     "read_sample", "job_submit", "job_get", "job_cancel", "job_list", "job_wait",
-    "workspace_list", "workspace_read", "workspace_search", "action_list", "action_run",
+    "workspace_list", "workspace_read", "workspace_search", "action_list", "action_run", "model_list",
 )
 
 
@@ -790,10 +791,11 @@ _DIRECT_INSTRUCTIONS = (
     "instruction, report and changed files. If that job has not finished yet, the new job is scheduled and starts "
     f"automatically when it finishes (at most {jobs.MAX_SCHEDULED_JOBS} scheduled jobs; if the previous job fails "
     "or is cancelled, the scheduled job ends as parent_failed without running). model and effort ("
-    f"{' / '.join(jobs.EFFORTS)}) are optional; defaults: {jobs.describe_defaults(False)}; a continuation on the "
+    f"{' / '.join(jobs.EFFORTS)}) are optional; defaults: " "{model_defaults}" "; a continuation on the "
     "same engine keeps the previous job's model / effort. Switch model / effort flexibly: use the model the user "
     "names, and otherwise match them to the task (lighter / lower for simple tasks, stronger / higher for hard "
-    "ones). timeout_min (1-"
+    "ones). model takes a model id or a short alias such as 'opus'; model_list lists the known models, their "
+    "aliases and the current defaults, and an unlisted new model id is passed through as is. timeout_min (1-"
     f"{jobs.TIMEOUT_MIN_MAX}, default {jobs.RUN_TIMEOUT_SEC // 60}) sets a job's time limit in minutes. "
     f"job_wait waits up to {jobs.WAIT_MAX_SEC} seconds for up to {jobs.WAIT_MAX_IDS} jobs and returns as soon as "
     "all of them finish; call it again to keep waiting. job_get returns a summary by default (state, report "
@@ -813,9 +815,11 @@ _GPT_INSTRUCTIONS = (
 )
 _GPT_DIRECT_INSTRUCTIONS = (
     " With engine 'gpt', mode 'research' runs GPT in a read-only sandbox that can search the web (its report cites "
-    "source URLs); mode 'research' without an engine uses 'gpt'. GPT defaults: model "
-    f"{jobs.CODEX_MODEL}, effort {jobs.CODEX_EFFORT}. While a GPT job runs, job_get also shows its progress."
+    "source URLs); mode 'research' without an engine uses 'gpt'. While a GPT job runs, job_get also shows its "
+    "progress."
 )
+# _DIRECT_INSTRUCTIONS の既定値の位置 (起動時に読んだモデル表の既定値で置き換える)
+_MODEL_DEFAULTS_MARK = "{model_defaults}"
 
 
 def _mcp_methods(job_manager: Optional[jobs.JobManager]) -> Dict[str, Any]:
@@ -824,7 +828,10 @@ def _mcp_methods(job_manager: Optional[jobs.JobManager]) -> Dict[str, Any]:
         return core.METHODS
     root = job_manager.workspace_root  # 直接編集モードのときだけ設定されている
     gpt = job_manager.gpt_enabled
-    job_tool_list = jobs.job_tools(root is not None, gpt=gpt, gpt_auto_start=job_manager.gpt_auto_start)
+    # 説明文の既定値は起動時のモデル表 (models.json) から作る (以後の変更は model_list と job_submit に即時反映)
+    model_table = jobs.load_models(job_manager.models_path)
+    job_tool_list = jobs.job_tools(root is not None, gpt=gpt, gpt_auto_start=job_manager.gpt_auto_start,
+                                   table=model_table)
     if root is not None:
         # 直接編集モードは DIRECT_TOOL_ORDER の固定順 (足りない・余るツールがあれば起動時に失敗させる)
         by_name = {tool["name"]: tool for tool in
@@ -834,7 +841,8 @@ def _mcp_methods(job_manager: Optional[jobs.JobManager]) -> Dict[str, Any]:
         tool_list = [by_name[name] for name in DIRECT_TOOL_ORDER]
     else:
         tool_list = [core.READ_SAMPLE_TOOL, *job_tool_list]
-    instructions = _DIRECT_INSTRUCTIONS if root is not None else _JOBS_INSTRUCTIONS
+    instructions = _DIRECT_INSTRUCTIONS.replace(_MODEL_DEFAULTS_MARK, jobs.describe_defaults(gpt, model_table)) \
+        if root is not None else _JOBS_INSTRUCTIONS
     if gpt:
         instructions += _GPT_INSTRUCTIONS
         if root is not None:
@@ -1143,7 +1151,8 @@ def _login_page(error: Optional[str] = None, status: int = 200) -> Response:
             f"（job_wait、1回最大{jobs.WAIT_MAX_SEC}秒）もできます。job_get は既定で要約（detail=\"summary\"）を"
             "返し、detail=\"full\" で全文と差分を返します）、外部ソフトの一覧・実行（action_list / action_run。"
             "運用者がこのPCに登録したコマンドやローカルのHTTPサービスを実行し、結果を作業フォルダの"
-            f"{jobs.OUTPUTS_DIR} フォルダに保存します。同時{jobs.MAX_ACTION_JOBS}件まで）"
+            f"{jobs.OUTPUTS_DIR} フォルダに保存します。同時{jobs.MAX_ACTION_JOBS}件まで）、"
+            "ワーカーのモデルの一覧（model_list。モデル ID・短縮名・既定値）"
         )
     elif _rt().jobs_enabled:
         operations = (
@@ -1465,15 +1474,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     rt = _rt()
     claude_version = (launcher.version if launcher is not None else None) or "version unknown"
     codex_version = (gpt_launcher.version if gpt_launcher is not None else None) or "version unknown"
+    models_path = job_manager.models_path if job_manager is not None else jobs.MODELS_FILE
+    model_table, models_problem = jobs.read_models(models_path)
+    claude_edit_default = jobs.table_defaults(model_table, jobs.ENGINE_CLAUDE, jobs.TASK_EDIT)
+    gpt_edit_default = jobs.table_defaults(model_table, jobs.ENGINE_GPT, jobs.TASK_EDIT)
     job_details: List[str] = []
     if config.workspace_root is not None:
         jobs_line = (f"ENABLED, DIRECT EDIT of {config.workspace_root} (Claude Code {claude_version}; "
                      "starts without PC-side approval; changes are not rolled back)")
+        if models_problem:
+            models_line = (f"  models   : built-in table ({models_path.name} {models_problem}; fix it - it is "
+                           "re-read on every job_submit / model_list)")
+        elif os.path.isfile(models_path):
+            models_line = (f"  models   : {models_path.name} ("
+                           + ", ".join(f"{len(model_table[e]['models'])} {e}" for e in jobs.ENGINES)
+                           + " models; re-read on every job_submit / model_list)")
+        else:
+            models_line = (f"  models   : built-in table (create {models_path.name} from models.example.json "
+                           "to change it)")
         job_details += [
             f"  job modes: edit (max {jobs.MAX_EDIT_JOBS} at a time) / research (no file changes; max "
             f"{jobs.MAX_RESEARCH_JOBS}, alongside edit); continue_from resumes / hands off; job_list lists jobs",
-            "  job models: clients may choose model / effort; defaults "
-            + jobs.describe_defaults(config.gpt_enabled),
+            "  job models: clients may choose model / effort (ids or aliases; model_list); defaults "
+            + jobs.describe_defaults(config.gpt_enabled, model_table),
+            models_line,
             f"  scheduling: continue_from an unfinished job / action_run after= (max {jobs.MAX_SCHEDULED_JOBS}); "
             f"job_wait up to {jobs.WAIT_MAX_SEC} s; timeout_min up to {jobs.TIMEOUT_MIN_MAX} min",
         ]
@@ -1485,8 +1509,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             actions_line += f"; {len(action_errors)} problem(s) - check with action_admin.py list"
         job_details.append(actions_line)
     elif config.jobs_enabled:
-        jobs_line = (f"ENABLED (Claude Code {claude_version}, {jobs.CLAUDE_MODEL} / "
-                     f"{jobs.CLAUDE_EFFORT}; approve locally with job_admin.py)")
+        jobs_line = (f"ENABLED (Claude Code {claude_version}, {' / '.join(claude_edit_default)}; "
+                     "approve locally with job_admin.py)")
     else:
         jobs_line = "disabled"
     if config.jobs_enabled:
@@ -1494,7 +1518,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             jobs_line += "; GPT worker disabled"
         else:
             jobs_line += (f"; GPT worker ENABLED (engine=gpt: Codex CLI {codex_version}, default "
-                          f"{jobs.CODEX_MODEL} / {jobs.CODEX_EFFORT}, edit: workspace-write sandbox, no network")
+                          f"{' / '.join(gpt_edit_default)}, edit: workspace-write sandbox, no network")
             if config.workspace_root is not None:
                 jobs_line += ", research: read-only sandbox + web search"
             jobs_line += "; its sandbox CAN READ files outside the workspace"

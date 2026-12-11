@@ -65,11 +65,11 @@ flowchart LR
 4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"`（Codex を使うなら `-EnableGpt -GptAutoStart` を追加）
 5. Gemini に `https://<host>.<tailnet>.ts.net/mcp` でカスタム連携を追加し、`.\setup-public.ps1 -SetRedirect "<uri>"`
 
-## MCP ツール（直接編集モード）
+## MCP ツール（直接編集モード、計 12 ツール）
 
 | ツール | 説明 |
 | --- | --- |
-| `job_submit` | `edit` または `research` ジョブを投入（`engine`、`model`、`effort`、`continue_from`、`timeout_min` は任意） |
+| `job_submit` | `edit` または `research` ジョブを投入（`engine`、`model`、`effort`、`continue_from`、`timeout_min` は任意。`model` は ID か `opus` / `sol` などの短縮名） |
 | `job_wait` | 1〜5 件のジョブの終了を最大 45 秒待ち、要約を返す |
 | `job_get` | ジョブの状態と結果を取得（既定は `detail="summary"`、全文と diff は `"full"`） |
 | `job_list` | 最近のジョブと、edit / research / action の使用中枠を一覧 |
@@ -79,7 +79,13 @@ flowchart LR
 | `workspace_search` | 作業フォルダ全体を部分一致で検索 |
 | `action_list` | 運用者が登録したローカルアクションと、受け付ける入力を一覧 |
 | `action_run` | 登録済みアクションをジョブとして実行（`text`、`input_path`、`after` は任意） |
+| `model_list` | 既知のワーカーモデルと短縮名、エンジン・モードごとの既定の model / effort を一覧 |
 | `read_sample` | 固定のサンプルファイルを返す（接続確認用） |
+
+モデル: 短縮名と既定値は `models.json`（`models.example.json` をコピーして作成。git 管理外）で決まり、無ければ組み込み表を
+使います。`job_submit` / `model_list` のたびに読み直すので再起動は不要です。表に無いモデル ID もそのまま通すため、新しい
+モデルにすぐ対応できます。もう一方のエンジンのモデル名は拒否します（`model_wrong_engine`）。Claude が指定と違うモデルを
+報告した場合も、ジョブは成功のまま `warnings: ["model_mismatch"]` を付けます。
 
 ## 動作要件
 

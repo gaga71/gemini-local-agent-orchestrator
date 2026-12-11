@@ -5,6 +5,7 @@ __pycache__/
 .jobs/
 logs/
 actions.json
+models.json
 .action-test/
 .probe-*/
 .backup-*/
