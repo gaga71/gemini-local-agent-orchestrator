@@ -291,7 +291,19 @@ MODEL_ALIASES_MAX = 10
 # engine -> {"models": {モデル ID: [短縮名, ...]}, "defaults": {mode: (model, effort)}}
 BUILTIN_MODELS: Dict[str, Dict[str, Any]] = {
     ENGINE_CLAUDE: {
-        "models": {"claude-opus-5-5": ["opus"], "claude-fable-5-2": ["fable"], "claude-sonnet-5-5": ["sonnet"], "claude-haiku-5-5": ["haiku"]},
+        "models": {
+            "claude-opus-5-5": ["opus"],
+            "claude-fable-5-2": ["fable"],
+            "claude-sonnet-5-5": ["sonnet"],
+            "claude-haiku-5-5": ["haiku"],
+            "claude-opus-5": [],
+            "claude-sonnet-5": [],
+            "claude-opus-4-8": [],
+            "claude-opus-4-7": [],
+            "claude-opus-4-6": [],
+            "claude-sonnet-4-6": [],
+            "claude-haiku-4-5-20251001": [],
+        },
         "defaults": {TASK_EDIT: (CLAUDE_MODEL, CLAUDE_EFFORT),
                      TASK_RESEARCH: (CLAUDE_RESEARCH_MODEL, CLAUDE_RESEARCH_EFFORT)},
     },
@@ -304,6 +316,9 @@ BUILTIN_MODELS: Dict[str, Dict[str, Any]] = {
             "gpt-6-astra": [],
             "gpt-6-sol": [],
             "gpt-6-luna": ["luna"],
+            "gpt-5.4": [],
+            "gpt-5.4-mini": [],
+            "gpt-5.3-codex": [],
         },
         "defaults": {TASK_EDIT: (CODEX_MODEL, CODEX_EFFORT),
                      TASK_RESEARCH: (CODEX_RESEARCH_MODEL, CODEX_RESEARCH_EFFORT)},
