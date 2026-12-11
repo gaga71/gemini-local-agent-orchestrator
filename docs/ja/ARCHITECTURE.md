@@ -373,15 +373,17 @@ __pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pyp
 | `output_ext` | `""` または `.ext`（小文字、1〜8 文字）。`{output}`（または HTTP / MCP の `response: "file"`。こちらは逆に `output_ext` が必須）が必要 |
 | `timeout_sec` | 10〜3600、既定 600 |
 
-`type: "cli"`：`argv`（リスト。先頭がプログラム、64 項目まで。`argv[0]` にプレースホルダは不可）、`cwd`（絶対パス、
+`type: "cli"`：`argv`（リスト。先頭がプログラム、64 項目まで。`argv[0]` は絶対パス必須で、相対パスや裸のコマンド名は
+拒否。プレースホルダも不可）、`cwd`（絶対パス、
 または `{workspace}` を含む。既定は作業フォルダ）、`stdin`（真偽値。`text` を UTF-8 で標準入力へ渡す）、`env`
 （`MCP_*` は不可）、`allow_leading_dash`（真偽値。既定 `false`）。シェルを使わずに起動します。`.bat`/`.cmd` では、
 置換後の値に `" % ! ^ & | < >` や改行が含まれる場合は実行を拒否します。`argv` の要素で、それ自体は `-` や `/` で
 始まらないのに置換後にそう始まるもの（例：`"{text}"` に `--pre=x.bat`。先頭の空白は無視し、PowerShell が `-` と同じに
 扱う U+2013〜U+2015 のダッシュも `-` とみなす）は、`allow_leading_dash` が `true` でない限り拒否します（`action_run` の時点で
 `invalid_input`、ジョブ開始時にも再確認）。運用者が自分でオプションの形に書いた要素（例：`--pattern={text}`）は
-対象外です。子プロセス（CLI、および後述の `run-http` / `run-mcp` の子プロセス）は、サーバーの環境変数から `MCP_*` と
-`API_KEY`・`SECRET`・`TOKEN`・`PASSWORD` を含む名前（大文字小文字は区別しない）を除いたものを継承し、そこに `env` の
+対象外です。子プロセス（CLI、および後述の `run-http` / `run-mcp` の子プロセス）は、サーバーの環境変数から `MCP_*`、
+`API_KEY`・`SECRET`・`TOKEN`・`PASSWORD`・`CREDENTIAL`・`PRIVATE_KEY`・`AUTH` を含む名前、名前全体が `PAT` か `_PAT` で
+終わる名前（大文字小文字は区別しない。`PATH` / `PATHEXT` は残る）を除いたものを継承し、そこに `env` の
 項目を書いたとおりに加えます（秘密らしい名前でも `env` で明示したものは渡します）。
 
 `type: "http"`：`method` は `POST`/`GET`/`PUT`。`url` は `http://127.0.0.1` か `http://localhost` のみ（ホスト・

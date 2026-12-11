@@ -93,8 +93,9 @@ Claude Code CLI はあなたの Windows ユーザーとして動くため、こ�
 - **環境変数:** Claude Code CLI / Codex CLI のワーカーには、許可リストの最小限（システムのパス、プロファイルの
   フォルダ、各 CLI の設定フォルダなど）だけを渡し、`MCP_*` や秘密らしい名前は決して渡しません。登録したアクション
   （`run-http` / `run-mcp` の補助プロセスと MCP サーバーを含む）は、`MCP_*` と
-  秘密らしい名前（`API_KEY`・`SECRET`・`TOKEN`・`PASSWORD` を含む名前。例：`*_API_KEY` / `*_SECRET` / `*_TOKEN` /
-  `*_PASSWORD`。大文字小文字は区別しない）を**除いた**ユーザー環境変数を継承します。アクション定義の `env` で
+  秘密らしい名前（`API_KEY`・`SECRET`・`TOKEN`・`PASSWORD`・`CREDENTIAL`・`PRIVATE_KEY`・`AUTH` を含む名前。例：
+  `*_API_KEY` / `*_TOKEN` / `GOOGLE_APPLICATION_CREDENTIALS`。および名前全体が `PAT` か `_PAT` で終わる名前。例：
+  `GITHUB_PAT`。大文字小文字は区別しない。`PATH` / `PATHEXT` は残る）を**除いた**ユーザー環境変数を継承します。アクション定義の `env` で
   明示した変数（MCP では `server.env`。サーバーにだけ渡す）は、書いたとおりに渡します。
 - **実行後のチェック:** 編集ジョブは、スナップショットが変更された、`.jobs\` 内のそのジョブ自身のフォルダに想定外の
   ファイルができた、除外対象の名前（`.git`、`.claude`、`.codex`、`.venv`、`venv`、`node_modules`、`.env*`、鍵ファイル

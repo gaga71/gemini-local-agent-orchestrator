@@ -372,7 +372,8 @@ Common fields:
 | `output_ext` | `""` or `.ext` (lowercase, 1–8 chars); requires `{output}` (or HTTP / MCP `response: "file"`, which in turn requires `output_ext`) |
 | `timeout_sec` | 10–3600, default 600 |
 
-`type: "cli"`: `argv` (list, program first, ≤ 64 items; placeholders not allowed in `argv[0]`), `cwd` (absolute or
+`type: "cli"`: `argv` (list, program first, ≤ 64 items; `argv[0]` must be an absolute path — relative paths and bare
+command names are refused — and cannot contain placeholders), `cwd` (absolute or
 containing `{workspace}`; default = workspace), `stdin` (bool: pass `text` as UTF-8 stdin), `env` (no `MCP_*`),
 `allow_leading_dash` (bool, default `false`).
 Launched without a shell; `.bat`/`.cmd` refuse substituted values containing `" % ! ^ & | < >` or newlines.
@@ -380,9 +381,10 @@ An `argv` item that does not itself start with `-` or `/` but would after substi
 `--pre=x.bat`; leading spaces ignored; the en / em dashes PowerShell accepts count as `-`) is refused — at `action_run`
 as `invalid_input`, and again when the job starts — unless `allow_leading_dash` is `true`. Items the operator wrote as
 options themselves (e.g. `--pattern={text}`) are not affected.
-The child (CLI, and the `run-http` / `run-mcp` children below) inherits the server's environment minus `MCP_*` and any name
-containing `API_KEY`, `SECRET`, `TOKEN` or `PASSWORD` (case-insensitive); `env` entries are then added as written,
-even if their names look secret.
+The child (CLI, and the `run-http` / `run-mcp` children below) inherits the server's environment minus `MCP_*`, any name
+containing `API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `AUTH`, and names that are `PAT` or
+end with `_PAT` (case-insensitive; `PATH` / `PATHEXT` are kept); `env` entries are then added as written, even if their
+names look secret.
 
 `type: "http"`: `method` `POST`/`GET`/`PUT`, `url` on `http://127.0.0.1` or `http://localhost` only (no placeholders
 in host/port; redirects to other hosts refused), `headers`, `body` (JSON) **or** `body_text`, `response`

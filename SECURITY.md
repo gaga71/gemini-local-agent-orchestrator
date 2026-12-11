@@ -89,7 +89,9 @@ design, so with `-GptAutoStart` files such as those in `.private\` can also be r
 - **Environment variables:** Claude Code CLI / Codex CLI workers get only a minimal allow-list (system paths, profile
   folders, the CLIs' config folders, …); `MCP_*` and secret-looking names are never passed. Registered actions
   (including the `run-http` / `run-mcp` helpers and MCP servers) inherit your user environment **except** `MCP_*` and secret-looking names (any name containing `API_KEY`,
-  `SECRET`, `TOKEN` or `PASSWORD`, e.g. `*_API_KEY` / `*_SECRET` / `*_TOKEN` / `*_PASSWORD`, case-insensitive);
+  `SECRET`, `TOKEN`, `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `AUTH`, e.g. `*_API_KEY` / `*_TOKEN` /
+  `GOOGLE_APPLICATION_CREDENTIALS`, plus names that are `PAT` or end with `_PAT` such as `GITHUB_PAT`; case-insensitive;
+  `PATH` / `PATHEXT` are kept);
   variables you set explicitly in the action's `env` (MCP: `server.env`, given to the server only) are passed as
   written.
 - **Post-run checks:** an edit job fails if its snapshot was modified, unexpected files appeared in its own job

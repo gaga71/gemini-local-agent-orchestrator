@@ -279,6 +279,21 @@ def check_definitions() -> None:
     check("other invalid definitions refused (unknown key / placeholder in argv[0] / missing receivers / MCP_ env "
           "/ relative cwd / timeout / GET body / forbidden header / type)", not passed, passed)
 
+    not_absolute: Dict[str, Any] = {
+        "cli bare name": {**CLI_DEF, "argv": ["python", *CLI_DEF["argv"][1:]]},
+        "cli relative path": {**CLI_DEF, "argv": ["tools\\conv.exe", *CLI_DEF["argv"][1:]]},
+        "cli dot-relative path": {**CLI_DEF, "argv": [".\\conv.exe", *CLI_DEF["argv"][1:]]},
+        "cli drive-relative path": {**CLI_DEF, "argv": ["C:conv.exe", *CLI_DEF["argv"][1:]]},
+        "mcp bare name": {**MCP_DEF, "server": {"argv": ["python", "-I", "server.py"]}},
+        "mcp relative path": {**MCP_DEF, "server": {"argv": ["bin\\server.exe"]}},
+    }
+    problems = {label: actions.validate_action("bad", d)[1] for label, d in not_absolute.items()}
+    check("argv[0] / server.argv[0] that is not an absolute path (bare command name, relative path) is refused "
+          "with a reason naming argv[0]; an absolute path (sys.executable) is accepted",
+          all(p and "argv[0]" in p and "absolute path" in p for p in problems.values())
+          and actions.validate_action("ok", CLI_DEF)[0] is not None
+          and actions.validate_action("ok", MCP_DEF)[0] is not None, problems)
+
     # --- type "mcp" ---
     norm, problem = actions.validate_action("summarize", MCP_DEF)
     check("valid mcp definition -> normalized (server cwd '' / env {}, response text, input required, no output, "
@@ -372,6 +387,14 @@ def check_expansion(tmp: Path) -> None:
           and upper_env.get("SELFTEST_PLAIN_VAR") == "kept" and upper_env.get("SELFTEST_EXPLICIT_TOKEN") == "explicit"
           and mixed == {"Path": "p"},
           (problem, sorted(k for k in upper_env if k.startswith("SELFTEST_")), mixed))
+
+    dropped = ["GOOGLE_APPLICATION_CREDENTIALS", "Aws_Shared_Credentials_File", "SSH_PRIVATE_KEY",
+               "GH_AUTH_SETUP", "OAUTH_CLIENT_ID", "GITHUB_PAT", "azure_devops_pat", "PAT", "pat"]
+    kept = ["PATH", "Path", "PATHEXT", "PSModulePath", "COMPAT", "PAT_DIR", "PATTERN", "SystemRoot"]
+    filtered = actions._child_env({name: "x" for name in dropped + kept}, {})
+    check("cli env: *CREDENTIAL* / *PRIVATE_KEY* / *AUTH* (any case) and names that are PAT or end with _PAT are not "
+          "inherited; PATH / PATHEXT / PSModulePath and other names that merely contain PAT are kept",
+          sorted(filtered) == sorted(kept), sorted(filtered))
 
     sdef, _ = actions.validate_action("stdin_tool", {"type": "cli", "description": "d", "argv": [PY], "stdin": True})
     s_argv, _, _, s_stdin = actions.build_invocation(sdef or {}, text="あいう {text}", workspace=ws)

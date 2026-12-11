@@ -60,32 +60,69 @@ def _instruction(job_dir: Path, rec: Dict[str, Any]) -> Tuple[Optional[str], boo
     return data.decode("utf-8", "replace"), jobs.sha256_hex(data) == rec.get("instruction_sha256")
 
 
+def _time_limit(value: Any) -> str:
+    """job.json の timeout_sec を表示用に (60 で割り切れれば分、そうでなければ秒)。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return "-"
+    sec = int(value)
+    return f"{sec // 60} min" if sec % 60 == 0 else f"{sec} sec"
+
+
+def _continuation(rec: Dict[str, Any]) -> Optional[str]:
+    """continued_from があれば「<前ジョブ> - <継続方法>」。予約中 (前ジョブ未終了) は継続方法が未定。"""
+    prev = rec.get("continued_from")
+    if not prev:
+        return None
+    how = {jobs.CONTINUE_RESUME: "resume (continues the previous job's worker session)",
+           jobs.CONTINUE_HANDOFF: "handoff (new worker session given the previous job's record)"}.get(
+        rec.get("continuation"), "resume / handoff decided when the previous job finishes")
+    return f"{jobs.escape_for_terminal(str(prev))} - {how}"
+
+
 def _print_job(job_id: str, rec: Dict[str, Any], text: Optional[str]) -> None:
     sha = str(rec.get("instruction_sha256") or "")
+    task = jobs._task_of(rec)
+    research = task == jobs.TASK_RESEARCH
+    engine = jobs.ENGINE_GPT if rec.get("engine") == jobs.ENGINE_GPT else jobs.ENGINE_CLAUDE
+    default_model, default_effort = jobs.default_model_effort(engine, task)
+    label = jobs.valid_label(rec.get("label"))
     print("=" * 72)
     print(f"Job ID      : {job_id}")
     print(f"State       : {rec.get('state')}" + (f" ({rec.get('reason')})" if rec.get("reason") else ""))
     print(f"Submitted   : {_local_time(rec.get('created_at'))}    "
           f"approval expires: {_local_time(rec.get('expires_at'))}")
+    print(f"Task        : {task}" + (" (research only: no file changes)" if research else ""))
+    print(f"Label       : {jobs.escape_for_terminal(label) if label else '-'}")
+    print(f"Time limit  : {_time_limit(rec.get('timeout_sec'))}")
+    continuation = _continuation(rec)
+    if continuation:
+        print(f"Continues   : {continuation}")
     print(f"Instruction : {rec.get('instruction_chars')} characters, sha256 {sha[:16]}...")
     if rec.get("mode") == "direct":
-        target = ("the workspace folder itself (direct edit; started automatically, no approval)"
-                  if rec.get("auto_start") else "the workspace folder itself (direct edit; runs after this approval)")
+        kind = "read-only research" if research else "direct edit"
+        target = (f"the workspace folder itself ({kind}; started automatically, no approval)"
+                  if rec.get("auto_start") else f"the workspace folder itself ({kind}; runs after this approval)")
     else:
         target = "a fresh copy of job_seed/dummy_project (this job's work folder only)"
     print("Target      : " + target)
-    if rec.get("engine") == jobs.ENGINE_GPT:
-        print(f"Worker      : GPT via Codex CLI, model {rec.get('model') or jobs.CODEX_MODEL}, "
-              f"effort {rec.get('effort') or jobs.CODEX_EFFORT}, "
-              "workspace-write sandbox (can run commands; writes only to the target folder; no network)")
+    if engine == jobs.ENGINE_GPT:
+        sandbox = ("read-only sandbox + web search (no file writes)" if research else
+                   "workspace-write sandbox (can run commands; writes only to the target folder; no network)")
+        print(f"Worker      : GPT via Codex CLI, model {rec.get('model') or default_model}, "
+              f"effort {rec.get('effort') or default_effort}, {sandbox}")
         print("WARNING     : GPT's sandbox can READ files outside the target folder (other drives, ~/.codex, "
               "~/.claude, Documents). Reject instructions that ask it to read or report such files.")
+        if research:
+            print("              This job can search the web, so text GPT reads may end up in its search queries.")
         print("              GPT also follows AGENTS.md and runs scripts found in the folder, which earlier jobs "
               "(Claude's too) may have written: check those as well, not only the instruction below.")
     else:
-        print(f"Worker      : Claude Code, model {rec.get('model') or jobs.CLAUDE_MODEL}, "
-              f"effort {rec.get('effort') or jobs.CLAUDE_EFFORT}, tools Read/Edit/Write")
-    print("Worker input: a fixed preamble (edit-only; not commands) followed by the instruction below")
+        tools = jobs.CLAUDE_TASK_TOOLS.get(task, jobs.CLAUDE_TASK_TOOLS[jobs.TASK_EDIT]).replace(",", "/")
+        print(f"Worker      : Claude Code, model {rec.get('model') or default_model}, "
+              f"effort {rec.get('effort') or default_effort}, tools {tools}")
+    print("Worker input: a fixed preamble ("
+          + ("research only; no file changes" if research else "edit-only") + "; not commands) "
+          "followed by the instruction below")
     print("Control and invisible characters are shown escaped (for example \\x1b, \\u202e).")
     print("-" * 72)
     for line in jobs.escape_for_terminal(text or "").split("\n"):

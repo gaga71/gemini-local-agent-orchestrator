@@ -6,14 +6,15 @@ r"""運用者がローカルに登録したアクション (CLI ツール / ロ�
 
     {"version": 1, "actions": {"<name>": {...}}}
 
-* cli  : argv をそのまま起動する (shell は使わない)。cwd を省略すると作業フォルダ。env は os.environ から
-         MCP_* と秘密らしい名前 (大文字にして API_KEY / SECRET / TOKEN / PASSWORD を含むもの) を除いたものに
-         定義の env を上書きする (定義の env で明示したキーは除外しない)。stdin: true なら text を UTF-8 で
-         標準入力へ渡す。http の子プロセスも同じ規則の env で起動する。
+* cli  : argv をそのまま起動する (shell は使わない。argv[0] は絶対パス必須で、相対パスや裸のコマンド名は拒否)。
+         cwd を省略すると作業フォルダ。env は os.environ から MCP_* と秘密らしい名前 (大文字にして API_KEY / SECRET /
+         TOKEN / PASSWORD / CREDENTIAL / PRIVATE_KEY / AUTH を含むもの、および名前全体が PAT か _PAT で終わるもの。
+         PATH / PATHEXT は残る) を除いたものに定義の env を上書きする (定義の env で明示したキーは除外しない)。
+         stdin: true なら text を UTF-8 で標準入力へ渡す。http の子プロセスも同じ規則の env で起動する。
 * http : http://127.0.0.1 / http://localhost のサービスへ 1 回リクエストする。送信は子プロセス
          (python -X utf8 actions.py run-http <run.json>) が行うので、ジョブ側からは CLI と同じに扱える。
          response "file" なら応答本文を出力ファイルへ保存し、"text" なら標準出力へ出す。
-* mcp  : stdio の MCP サーバー (server.argv を shell なしで起動。cwd を省略すると作業フォルダ、env は cli と同じ
+* mcp  : stdio の MCP サーバー (server.argv を shell なしで起動。server.argv[0] は絶対パス必須。cwd を省略すると作業フォルダ、env は cli と同じ
          規則) の決まった 1 ツール (tool) を、arguments を引数にして 1 回呼ぶ。呼び出しは子プロセス
          (python -X utf8 actions.py run-mcp <run.json>) が行う: initialize (クライアントの capabilities は {}) →
          notifications/initialized → tools/call。サーバーからの要求 (sampling/*・elicitation/*・roots/* など) は
@@ -110,7 +111,9 @@ _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _HEADER_NAME_RE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}")
 _FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection"})
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_SECRET_ENV_PARTS: Tuple[str, ...] = ("API_KEY", "SECRET", "TOKEN", "PASSWORD")   # 親から継承しない名前 (大文字で比較)
+# 親から継承しない名前 (大文字にして、どこかに含むもの)。PAT (personal access token) は PATH / PATHEXT を
+# 除外しないよう部分一致にせず、_inherited_env_ok で名前全体が PAT か _PAT で終わるものだけ除外する
+_SECRET_ENV_PARTS: Tuple[str, ...] = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY", "AUTH")
 _BATCH_SUFFIXES = (".bat", ".cmd")
 _CMD_SPECIAL_RE = re.compile(r'["%!^&|<>\r\n]')   # .bat/.cmd の引数で cmd.exe が解釈しうる文字
 # argv の要素がこれで始まるとオプションとして解釈されうる (- と Windows の /、PowerShell が - と同じに扱う
@@ -248,6 +251,9 @@ def _normalize_cli(defn: Mapping[str, Any]) -> Dict[str, Any]:
     items = [_text(arg, f"argv[{i}]", MAX_ARG_CHARS, empty_ok=i > 0, controls_ok=i > 0) for i, arg in enumerate(argv)]
     if "{" in items[0] and has_placeholder(items[0]):
         raise ActionError("argv[0] (the program) must be fixed; placeholders are not allowed there")
+    if not os.path.isabs(items[0]):
+        raise ActionError("argv[0] (the program) must be an absolute path such as C:\\path\\to\\tool.exe "
+                          "(relative paths and bare command names are not allowed)")
     cwd = defn.get("cwd")
     cwd = _text("" if cwd is None else cwd, "cwd", MAX_PATH_CHARS, empty_ok=True)
     if cwd:
@@ -314,6 +320,9 @@ def _normalize_mcp(defn: Mapping[str, Any]) -> Dict[str, Any]:
     if any(has_placeholder(arg) for arg in items):
         raise ActionError("server.argv must be fixed; placeholders are not allowed there (only the string values "
                           "in arguments are substituted)")
+    if not os.path.isabs(items[0]):
+        raise ActionError("server.argv[0] (the server program) must be an absolute path such as "
+                          "C:\\path\\to\\server.exe (relative paths and bare command names are not allowed)")
     cwd = server.get("cwd")
     cwd = _text("" if cwd is None else cwd, "server.cwd", MAX_PATH_CHARS, empty_ok=True)
     if cwd:
@@ -595,7 +604,9 @@ def _substitute_json(obj: Any, values: Mapping[str, str]) -> Any:
 def _inherited_env_ok(name: str) -> bool:
     """親プロセスの環境変数をアクションへ引き継いでよいか (MCP_* と秘密らしい名前は引き継がない)。"""
     upper = name.upper()
-    return not upper.startswith("MCP_") and not any(part in upper for part in _SECRET_ENV_PARTS)
+    if upper.startswith("MCP_") or any(part in upper for part in _SECRET_ENV_PARTS):
+        return False
+    return not (upper == "PAT" or upper.endswith("_PAT"))   # GITHUB_PAT など。PATH / PATHEXT は残す
 
 
 def _child_env(source: Mapping[str, str], overrides: Mapping[str, str]) -> Dict[str, str]:
