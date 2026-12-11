@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "actions": {
+    "run_tests": {
+      "type": "cli",
+      "description": "Run the project's test suite (pytest) in the workspace folder. Takes no input; the test output is returned in the job report.",
+      "argv": [
+        "C:\\path\\to\\python.exe",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "cwd": "{workspace}",
+      "input": "none",
+      "output_ext": "",
+      "timeout_sec": 900,
+      "stdin": false,
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    },
+    "convert_file": {
+      "type": "cli",
+      "description": "Convert a file in the workspace (e.g. Markdown) to HTML with a local converter tool.",
+      "argv": [
+        "C:\\path\\to\\mytool\\.venv\\Scripts\\python.exe",
+        "convert.py",
+        "--in",
+        "{input}",
+        "--out",
+        "{output}"
+      ],
+      "cwd": "C:\\path\\to\\mytool",
+      "input": "required",
+      "output_ext": ".html",
+      "timeout_sec": 600,
+      "stdin": false,
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    },
+    "local_api": {
+      "type": "http",
+      "description": "Send text to a local HTTP API (127.0.0.1 / localhost only) and save the response as a file.",
+      "method": "POST",
+      "url": "http://127.0.0.1:8000/api/generate",
+      "body": {
+        "prompt": "{text}",
+        "max_items": 20
+      },
+      "headers": {},
+      "response": "file",
+      "input": "required",
+      "output_ext": ".json",
+      "timeout_sec": 300
+    }
+  }
+}

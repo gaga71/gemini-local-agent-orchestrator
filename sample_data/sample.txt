@@ -1,0 +1,7 @@
+gemini-local-agent-orchestrator: DUMMY SAMPLE FILE
+==================================================
+これは MCP 接続検証用の固定ダミーファイルです。
+実データ・秘密情報は含みません。
+
+sample_id: SAMPLE-0001
+message: Hello from read_sample()

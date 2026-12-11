@@ -1,0 +1,3 @@
+DUMMY PROJECT SAMPLE
+line 1: hello
+line 2: this file exists only for edit-job testing

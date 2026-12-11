@@ -1,0 +1,336 @@
+# ARCHITECTURE.md — 技術仕様
+
+[English](../../ARCHITECTURE.md)
+
+**gemini-local-agent-orchestrator** の技術仕様の正本です。この文書と他のドキュメントが食い違う場合はこの文書が優先し、
+この文書とコードが食い違う場合はコードが優先します（その場合は issue で知らせてください）。脅威モデルは
+[SECURITY.md](SECURITY.md) を参照してください。
+
+## 1. 構成要素
+
+| ファイル | 役割 |
+| --- | --- |
+| `public_server.py` | 公開（認証必須）モード。Flask + Authlib による OAuth 2.0 認可サーバーと Streamable HTTP MCP エンドポイント `/mcp`。waitress で `127.0.0.1:8766`（16 スレッド）に待ち受け。 |
+| `jobs.py` | ジョブ管理：キュー、並行枠、予約、ワーカー起動（Windows Job Object）、スナップショット、diff、レポート、resume / handoff。 |
+| `workspace.py` | 作業フォルダのルート検査と読み取り専用の `workspace_*` ツール、除外規則、スナップショット走査。 |
+| `actions.py` | `actions.json` のスキーマ・検証・プレースホルダ置換、`action_list` / `action_run` の定義、`run-http` 補助。 |
+| `action_admin.py` | アクションの登録・試運転・一覧・削除を行う運用者用 CLI。 |
+| `job_admin.py` | ローカル承認が必要なジョブを承認・却下する運用者用 CLI。 |
+| `setup-public.ps1` / `public_setup.py` | 対話式の初期設定。DPAPI で暗号化した設定 `.private\public-config.dpapi` を書き込む。 |
+| `start-public.ps1` | 設定を復号してこのプロセス限定の `MCP_*` 変数に設定し、`public_server.py` を起動する。 |
+| `autostart.ps1` | ログオン時に `start-public.ps1` を実行するタスクスケジューラのタスクを登録する。 |
+| `server.py` | ローカル専用の検証用サーバー（`127.0.0.1:8765`、認証なし、`read_sample` のみ）。絶対に公開しないこと。 |
+
+公開モードの依存パッケージは `Authlib>=1.9,<2`、`Flask>=3,<4`、`waitress>=3,<4` です。それ以外は Python 標準
+ライブラリのみで動作します。
+
+## 2. OAuth 2.0 と MCP の流れ
+
+```mermaid
+sequenceDiagram
+    participant G as Gemini（Web）
+    participant T as Tailscale Funnel
+    participant S as public_server.py
+    participant U as 運用者（ブラウザ）
+    G->>T: GET /.well-known/oauth-protected-resource/mcp
+    T->>S: （127.0.0.1:8766 へ転送）
+    S-->>G: リソースメタデータ（RFC 9728）、scope mcp:bridge
+    G->>S: GET /.well-known/oauth-authorization-server（RFC 8414）
+    G->>U: /oauth/authorize へリダイレクト（PKCE S256、redirect_uri）
+    U->>S: 運用者パスワード（scrypt で照合、ロックアウトあり）
+    S-->>G: 302 redirect_uri?code=...（コードは 5 分有効・1 回限り）
+    G->>S: POST /oauth/token（クライアントシークレット + code_verifier）
+    S-->>G: アクセストークン（1 時間）+ リフレッシュトークン（30 日）
+    G->>S: POST /mcp  Authorization: Bearer <access>
+    S-->>G: JSON-RPC の結果（tools/list、tools/call など）
+    G->>S: POST /oauth/token grant_type=refresh_token
+    S-->>G: 新しいアクセストークン、同じリフレッシュトークン、期限を now + 30 日に更新
+```
+
+エンドポイント：
+
+| パス | 用途 |
+| --- | --- |
+| `/.well-known/oauth-protected-resource` と `.../mcp` | 保護リソースのメタデータ（RFC 9728）。 |
+| `/.well-known/oauth-authorization-server` | 認可サーバーのメタデータ（RFC 8414）。 |
+| `/oauth/authorize` | 同意画面（GET）とパスワード照合（POST）。 |
+| `/oauth/token` | `authorization_code` と `refresh_token` グラント。`resource` を送る場合は `<base>/mcp` と一致する必要がある（RFC 8707）。 |
+| `/oauth/revoke` | トークン失効（RFC 7009）。アクセスとリフレッシュを組で失効させる。 |
+| `/mcp` | HTTP POST による MCP JSON-RPC。Bearer トークン必須（GET / DELETE は 405）。 |
+
+サーバーが強制する規則：
+
+- **事前登録済みのコンフィデンシャルクライアント 1 件のみ**（動的登録なし）。シークレットは SHA-256 でのみ保持し、
+  `client_secret_basic` または `client_secret_post` で認証します。
+- **PKCE は S256 のみ。** `plain` やチャレンジの省略は拒否します。
+- **redirect_uri** は登録値との完全一致のみ。登録できるのは Google 公式のホスト
+  （`oauth-redirect[-sandbox|-test].googleusercontent.com`）上の、パス `/r/<id>` または `/a/<id>` の URI だけです。
+- **スコープ:** 単一スコープ `mcp:bridge`。古いスコープで保存されたリフレッシュトークンは復元しません。
+- **運用者認証:** scrypt ハッシュ。15 分以内に 5 回失敗するとサインインをロックします。
+- **トークンの保存:** 認可コードとアクセストークンは SHA-256 ハッシュとしてメモリ上にのみ保持し、プロセス終了で
+  消えます。リフレッシュトークンは**非回転**（Google の Persistent Linking の要件）で、**期限は使うたびに 30 日へ
+  延長**されます。その SHA-256 ハッシュ（平文は保存しない）とクライアント ID・リソース・スコープ・期限を
+  `.private\refresh-tokens.json` に原子的に書き込み（最大 20 件）、起動時にクライアント ID とリソースが一致すれば
+  復元します。
+- **リクエストの検査:** `Host` は公開ホストまたは `127.0.0.1/localhost:<port>` のみ。`Origin` がある場合は公開
+  ベース URL と一致する必要があります。本文は JSON のみで、上限は 64 KB（Flask `MAX_CONTENT_LENGTH`、Waitress 側は 1 MB）です。アクセスログにはメソッド・パス・
+  ステータス・固定の理由タグだけを記録します。
+
+MCP：プロトコルバージョン `2025-11-25`、`2025-06-18`、`2025-03-26` に対応。ステートレス（セッションヘッダなし、
+SSE なし）で、バッチリクエストは拒否します。ツールの結果は `content[0].text` に JSON テキストで入り、失敗時は
+`isError` が設定されます。
+
+## 3. サーバーのモード
+
+| 設定 | モード | ツール |
+| --- | --- | --- |
+| （なし） | 読み取りのみ | `read_sample` |
+| `MCP_JOBS_ENABLED=1` のみ | ダミープロジェクトのジョブ（検証用） | `read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`。すべてのジョブに `job_admin.py approve` が必要 |
+| `MCP_WORKSPACE_ROOT=<folder>` | **直接編集モード**（通常の利用） | 全 11 ツール：`read_sample`、`job_submit`、`job_get`、`job_cancel`、`job_list`、`job_wait`、`workspace_list`、`workspace_read`、`workspace_search`、`action_list`、`action_run` |
+
+`MCP_GPT_ENABLED=1` で `engine` 引数が加わります。直接編集モードでは、Claude のジョブとアクションのジョブは自動で
+開始します。GPT のジョブが自動で開始するのは `MCP_GPT_AUTO_START=1` のときだけで、それ以外は最大 30 分間
+`job_admin.py approve` を待ちます。
+
+## 4. ジョブ
+
+### 4.1 種類と並行枠
+
+| 種類（`mode`） | 作成元 | 同時実行の上限 | ファイルを書き込むか |
+| --- | --- | --- | --- |
+| `edit` | `job_submit`（既定） | **1**（待機中 + 実行中） | はい。作業フォルダへ直接 |
+| `research` | `job_submit(mode="research")` | **2**。編集ジョブと並行可 | いいえ（スナップショット・diff なし） |
+| `action` | `action_run` | **1** | `outputs\` 配下の出力ファイルのみ（と、登録コマンド自体が行うこと） |
+| 予約（種類を問わない） | 未完了のジョブを指す `continue_from` / `after` | 全体で **5**。待っている間は上記の枠を使わない | — |
+
+枠が埋まっている場合は、実行中のジョブ ID を添えて `error: "busy"` を返します。
+
+### 4.2 状態遷移
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: job_submit / action_run
+    pending --> pending: 予約中（親ジョブを wait_for）
+    pending --> running: 枠が空く（自動開始）\nまたは承認（自動開始なしの GPT）
+    pending --> failed: parent_failed / handoff_unavailable
+    pending --> expired: approval_timeout（30 分）
+    pending --> rejected: rejected_by_operator
+    pending --> cancelled: job_cancel
+    running --> succeeded
+    running --> failed: timeout / cli_failed / resume_failed / ...
+    running --> cancelled: job_cancel
+    succeeded --> [*]
+    failed --> [*]
+    cancelled --> [*]
+    expired --> [*]
+    rejected --> [*]
+```
+
+終端状態は `succeeded`、`failed`、`cancelled`、`expired`、`rejected` です。主な `reason` コード：
+
+| 分類 | コード |
+| --- | --- |
+| ゲートウェイによる停止 | `cancelled`、`timeout`、`output_limit`（stdout + stderr で 2 MB）、`gateway_shutdown`、`gateway_restarted`、`gpt_usage_limit` |
+| ワーカーの結果 | `cli_failed`、`cli_output_invalid`、`cli_reported_error`、`model_mismatch`、`resume_failed`、`launch_failed`、`cli_changed` |
+| 予約 | `parent_failed`、`handoff_unavailable`、`approval_timeout` |
+| 実行後の安全チェック | `base_modified`、`files_written_outside_work`、`unsafe_work_tree`、`report_unavailable`、`diff_unavailable` |
+| 作業フォルダ | `workspace_unavailable`、`workspace_unsafe`、`workspace_too_large`、`workspace_error` |
+| アクション | `action_invalid`、`action_mismatch`、`input_mismatch`、`input_unavailable`、`action_invalid_input`、`output_unavailable` |
+
+起動時に見つかった未完了のジョブは `failed` / `gateway_restarted` になり、自動で再開されることはありません。
+`.jobs\` には新しい順に 50 件のジョブフォルダを保持し、それより古い終了済みのものは自動で削除します。
+
+### 4.3 編集ジョブの流れ（直接編集モード）
+
+1. 作業フォルダのスナップショットを `.jobs\<id>\base` に取ります（比較専用。除外対象の名前と `outputs\` は対象外。
+   上限は 5,000 ファイル / 100 MB。リンクやジャンクションはたどりません）。
+2. 作業フォルダを `cwd` としてワーカーを起動し、固定の前置き文の後に指示文を **stdin** で渡します。
+3. 監視：ジョブごとの制限時間（`timeout_min`、既定 20 分、最大 60 分）、出力上限、取り消し。
+4. 再走査して unified diff（上限 256 KB）と変更ファイル一覧を作り、安全チェックを行ってレポートを保存します。
+5. **ロールバックなし**：最終状態にかかわらず、変更は作業フォルダに残ります。
+
+### 4.4 `job_submit` の引数
+
+| 引数 | 値 | 既定値 |
+| --- | --- | --- |
+| `instruction` | 1〜8000 文字。タブ・改行以外の制御文字は不可 | 必須 |
+| `mode` | `edit` / `research` | `edit`。`continue_from` 指定時は親ジョブの mode |
+| `engine` | `claude` / `gpt`（`MCP_GPT_ENABLED=1` のときのみ） | `continue_from` 指定時は親のエンジン。GPT 有効時の `research` は `gpt`。それ以外は `claude` |
+| `model` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` | 4.6 を参照。同じエンジンでの継続は親の値を引き継ぐ |
+| `effort` | `low` / `medium` / `high` / `xhigh` / `max` | 4.6 を参照。同じエンジンでの継続は親の値を引き継ぐ |
+| `continue_from` | 32 桁の 16 進ジョブ ID | — |
+| `timeout_min` | 1〜60 | 20（引き継がない） |
+
+その他のジョブ用ツール：
+
+- `job_wait(job_ids[1..5], timeout_sec 0..45、既定 30)` は、指定したジョブがすべて終端状態になるか時間切れになった
+  時点で、`done`、`waited_sec`、各ジョブの要約を返します。同時に待機できるのは 4 件までです。
+- `job_get(job_id, detail="summary"|"full")`。**要約（既定）:** state、engine、mode、model、effort、継続情報、
+  `scheduled_after`、`resumable`、4,000 文字に切り詰めたレポート、最大 100 件の変更ファイル、`diff_available`、
+  `skipped_count`、`hint`。実行中の GPT ジョブは `progress`（イベント数、実行コマンド数、最新メッセージ）も返します。
+  **全文:** レポート全体（32,000 文字）、全変更ファイル、diff（64,000 文字）、スキップ一覧。
+- `job_list(state="all"|"active", limit 1..50、既定 20)` は、ジョブ（新しい順）と枠の使用状況を返します。
+- `job_cancel(job_id)` は、待機中・予約中のジョブを取り消すか、実行中のジョブのプロセスツリー全体を終了させます。
+
+### 4.5 継続：resume・handoff・予約
+
+`continue_from=<job_id>`：
+
+| 親ジョブ | 同じエンジンでセッションが記録されている | 別エンジン / セッションなし / 親がアクション |
+| --- | --- | --- |
+| 終了済み | ネイティブのセッションを **resume**（`claude --resume <uuid>` / `codex exec resume <thread_id>`） | **handoff**：新しいセッションの stdin の冒頭に固定の前置き文、続けて親の指示（4,000 文字まで）・レポート（12,000 文字まで）・変更ファイル（100 件まで）、最後に新しい指示を渡す |
+| 未完了 | **予約**：`wait_for` 付きで `pending` のまま待ち、親が成功したら上記の方法を選ぶ。それ以外で終わった場合は `failed` / `parent_failed`（後続の予約にも伝わる） | 同左 |
+
+- resume に失敗したジョブは `resume_failed` で終わり、黙って新しいセッションに切り替えることはしません。そのジョブを
+  さらに継続する場合は handoff になります。
+- 同じセッションを 2 つのジョブが同時に使うことはありません（`session_in_use`）。
+- `action_run(after=<job_id>)` も同じ予約の仕組みを使います。編集・調査ジョブはアクションのジョブを
+  `continue_from` に指定して、その出力を扱えます（常に handoff。既定のエンジンは `claude`、mode は `edit`）。
+
+### 4.6 ワーカー：起動引数と既定のモデル
+
+**Claude Code**（常にこの形）：
+
+```text
+claude --print --restricted --safe-mode --strict-mcp-config
+       --tools <Read,Edit,Write | Read>
+       --permission-mode acceptEdits --permission-prompts none
+       --model <model> --effort <effort> --output-format json
+       [--session-id <uuid> | --resume <uuid>]
+```
+
+`edit` は `--tools Read,Edit,Write`、`research` は `--tools Read`。シェルなし、MCP サーバーなし、フォールバック
+モデルなしです。
+
+**Codex CLI**（`engine="gpt"`）：
+
+```text
+codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --json
+      -c approval_policy="never" -c windows.sandbox="elevated"
+      --model <model> -c model_reasoning_effort="<effort>"
+      edit:     -c sandbox_mode="workspace-write" -c sandbox_workspace_write.network_access=false
+      research: -c sandbox_mode="read-only" -c web_search="live"
+      [<thread_id>] -
+```
+
+既定値：
+
+| エンジン / mode | モデル | effort |
+| --- | --- | --- |
+| claude / edit | `claude-opus-5-5` | `xhigh` |
+| claude / research | `claude-fable-5-2` | `high` |
+| gpt / edit と research | `gpt-6-luna` | `xhigh` |
+
+両エンジン共通の起動の詳細：
+
+- **実行ファイルの探索順:** `MCP_CLAUDE_PATH` / `MCP_CODEX_PATH`（絶対パス）→ 既定のインストール先
+  （`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`、Codex はスタンドアロン版の
+  `%CODEX_HOME%`/`%USERPROFILE%\.codex\packages\standalone\releases\<動作確認済みの版>\bin\codex.exe`）→ `PATH`。
+- **バージョン確認:** 起動時に `--version` を実行します。動作確認済みの版（`jobs.py` の `CLAUDE_EXPECTED_VERSION`、
+  `CODEX_EXPECTED_VERSION`）と違っても**警告**を出すだけで、サーバーが起動を拒否するのは `--version` 自体が失敗した
+  ときだけです。実行ファイルの SHA-256 を起動時に記録し、ワーカー起動のたびに照合します（`cli_changed`）。
+- **プロセス:** 一時停止状態で作成し、`KILL_ON_JOB_CLOSE` 付きの Windows Job Object に入れてから再開します。シェルは
+  使わず、コンソールウィンドウも出しません。取り消し・時間切れ・サーバー終了でプロセスツリーごと終了させます。
+- **環境変数:** 許可リストのみ（システムのパス、プロファイルのフォルダ、`CLAUDE_CONFIG_DIR`、`CODEX_HOME` など）に
+  `DISABLE_AUTOUPDATER=1` を加えます。`MCP_*` や秘密らしい名前（`API_KEY`、`TOKEN`、`SECRET`、`PASSWORD`、
+  `CREDENTIAL`）は除去します。
+- `model` / `effort` / セッション ID は検証したうえで、argv の固定されたオプション値の位置にだけ入れます。
+
+## 5. 作業フォルダ用ツールと除外規則
+
+ルートは運用者が決めます（`-WorkspaceRoot`）。既存・絶対パス・ローカル（ネットワークでない）ドライブ上・ドライブの
+ルートではない・`.`/`..` を含まない・どの階層にもリンクやジャンクションがない・ブリッジのフォルダと重ならない、
+という条件を満たす必要があります。MCP クライアントが渡せるのは相対パスだけで、1 階層ずつ実在するエントリ名と照合
+します。
+
+一覧・読み取り・検索・スナップショット・diff から除外するもの：ディレクトリ `.git .hg .svn .venv venv node_modules
+__pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pypirc .netrc .git-credentials`、拡張子
+`.pem .key .pfx .p12 .dpapi`、`.env.example`・`.env.sample`・`.env.template` 以外の `.env*`。リンクとジャンクション
+は一覧には出ますが、たどりません。上限：一覧 1,000 件、読み取り 1 MB / 64,000 文字、検索 3,000 ファイル / 30 MB /
+5 秒 / 200 件。応答にルートの絶対パスは含めません。
+
+## 6. `actions.json`
+
+`action_admin.py`（または手編集）で管理します。MCP からは**書き換えできず**、`action_list` / `action_run` のたびに
+読み直します（再起動不要）。不正な定義はその 1 件だけを飛ばします。
+
+```json
+{"version": 1, "actions": {"<name>": { "type": "cli" | "http", ... }}}
+```
+
+共通フィールド：
+
+| フィールド | 規則 |
+| --- | --- |
+| 名前（キー） | `^[a-z][a-z0-9_]{0,31}$`、Windows のデバイス名は不可。最大 100 件、ファイルは 1 MB まで |
+| `description` | 必須、500 文字まで（Gemini に表示される） |
+| `input` | `required` / `optional` / `none`。既定は `{text}`/`{input}`/stdin を使うなら `required`、使わないなら `none` |
+| `output_ext` | `""` または `.ext`（小文字、1〜8 文字）。`{output}`（または HTTP の `response: "file"`）が必要 |
+| `timeout_sec` | 10〜3600、既定 600 |
+
+`type: "cli"`：`argv`（リスト。先頭がプログラム、64 項目まで。`argv[0]` にプレースホルダは不可）、`cwd`（絶対パス、
+または `{workspace}` を含む。既定は作業フォルダ）、`stdin`（真偽値。`text` を UTF-8 で標準入力へ渡す）、`env`
+（`MCP_*` は不可）。シェルを使わずに起動します。`.bat`/`.cmd` では、置換後の値に `" % ! ^ & | < >` や改行が含まれる
+場合は実行を拒否します。
+
+`type: "http"`：`method` は `POST`/`GET`/`PUT`。`url` は `http://127.0.0.1` か `http://localhost` のみ（ホスト・
+ポート部分にプレースホルダは不可。他ホストへのリダイレクトは拒否）。`headers`、`body`（JSON）**または**
+`body_text`、`response` は `file`/`text`。送信は子プロセス（`actions.py run-http`）が行うため、CLI アクションと同様
+に監視されます。
+
+プレースホルダは 1 回だけ置換されます（再展開なし）：`{input}` は `input_path` の絶対パス、`{text}`、`{output}` は
+出力先の絶対パス `<workspace>\outputs\<name>\<job_id><ext>`、`{workspace}`。URL 中の値はパーセントエンコードします。
+`action_list` が公開するのは名前・種類・説明・受け付ける入力・出力の拡張子・制限時間だけで、argv・URL・cwd・env は
+公開しません。ジョブのレポートには、終了コード、stdout の末尾 4,000 文字と stderr の末尾 2,000 文字、出力ファイル
+（相対パスとサイズ）が入ります。例：[actions.example.json](../../actions.example.json)。
+
+## 7. 設定
+
+`start-public.ps1` は `.private\public-config.dpapi` を復号し、次の変数を**このプロセスに限って**設定します。
+
+| 変数 | 意味 |
+| --- | --- |
+| `MCP_PUBLIC_BASE_URL` | `https://<host>.<tailnet>.ts.net`（パスなし） |
+| `MCP_PUBLIC_PORT` | 127.0.0.1 で待ち受けるポート（8766。8765 は `server.py` 用に予約） |
+| `MCP_OAUTH_CLIENT_ID` | 事前登録したクライアント ID |
+| `MCP_OAUTH_CLIENT_SECRET_SHA256` | 16 進 64 文字 |
+| `MCP_OAUTH_REDIRECT_URIS` | 空白またはカンマ区切りの、Google 公式の redirect URI |
+| `MCP_OPERATOR_PASSWORD_SCRYPT` | `scrypt:N:r:p:salt:hash` |
+| `MCP_JOBS_ENABLED` | `1` でジョブを有効化（次の 2 つを設定すると自動的に有効） |
+| `MCP_WORKSPACE_ROOT` | 直接編集モードの作業フォルダ（`-WorkspaceRoot`） |
+| `MCP_GPT_ENABLED` | `1` で `engine="gpt"` を許可（`-EnableGpt`） |
+| `MCP_GPT_AUTO_START` | `1` で GPT ジョブを承認なしで開始（`-GptAutoStart`。上の 2 つが必要） |
+| `MCP_LOG_FILE` | 標準エラーをこのファイルに追記（`-LogFile`。5 MB で退避） |
+| `MCP_CLAUDE_PATH` | 任意。`claude.exe` の絶対パス（自分で設定する） |
+| `MCP_CODEX_PATH` | 任意。`codex.exe` の絶対パス（自分で設定する） |
+
+値が不正または不足している場合、サーバーは起動を拒否します（fail closed）。エラーメッセージには変数名だけを出し、
+値は出しません。`public_server.py --check-config` は、起動もトークン保存ファイルへのアクセスもせずに検証だけを
+行います。
+
+## 8. ディスク上のファイル
+
+| パス | 内容 | git 管理 |
+| --- | --- | --- |
+| `.private\public-config.dpapi` | DPAPI で暗号化した設定（ハッシュ、URL） | しない |
+| `.private\refresh-tokens.json` | リフレッシュトークンの SHA-256 ハッシュと期限 | しない |
+| `.jobs\<id>\` | `job.json`、指示文、レポート、diff、`base\` スナップショット | しない |
+| `logs\public-server.log` | サーバーのログ | しない |
+| `actions.json` | 登録済みアクション | しない |
+| `.action-test\` | `action_admin.py test` の出力 | しない |
+| `<workspace>\outputs\<name>\` | アクションの出力 | （作業フォルダ側） |
+
+## 9. テスト
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 public_selftest.py     # OAuth、メタデータ、MCP、トークン永続化（インプロセス）
+.\.venv\Scripts\python.exe -X utf8 workspace_selftest.py  # ルート検査、除外規則、直接編集ジョブ
+.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # 偽の Claude CLI によるジョブ機構
+.\.venv\Scripts\python.exe -X utf8 gpt_selftest.py        # 偽の Codex CLI による GPT ワーカー
+.\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json、action_admin、action_run
+```
+
+セルフテストは一時フォルダと偽の CLI を使い、本番と同じ `SubprocessLauncher`（Job Object、一時停止起動、stdin、
+出力上限）経由で動かします。実際の CLI の起動、実際の秘密情報の読み取り、実際の作業フォルダへのアクセスは行いません。
+`smoke_test.py [port]` はローカル専用の `server.py` を確認します。エンドツーエンドで確認するには、
+`start-public.ps1 -CheckConfig` を実行してからサーバーを起動し、Gemini から `read_sample` を呼び出してください。

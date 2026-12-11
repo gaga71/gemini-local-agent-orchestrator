@@ -1,0 +1,180 @@
+<#
+.SYNOPSIS
+  Register / remove / inspect a Task Scheduler task that starts the public server at logon.
+
+.DESCRIPTION
+  -Install    Registers the task "gemini-local-agent-orchestrator" for the current user. At logon (30 s delay) it runs:
+                powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File <here>\start-public.ps1
+                  -WorkspaceRoot <WorkspaceRoot> -EnableGpt -GptAutoStart -LogFile <here>\logs\public-server.log
+              Runs only while you are logged on (Interactive, not elevated), so the DPAPI-protected config can be
+              decrypted (same Windows user) and no password is stored in Task Scheduler.
+              No time limit; a second copy is not started while one runs; restarted up to 3 times (every
+              1 minute) when the task fails; also starts / keeps running on battery.
+              NOTE: -GptAutoStart means GPT jobs start without local approval and GPT can read files outside
+              the workspace. Remove the task (-Uninstall) if you do not want that.
+              Re-running -Install replaces the task (for example to change -WorkspaceRoot).
+              The task is not started now; use Start-ScheduledTask (printed below) or log on again.
+  -Uninstall  Removes the task (and a task registered under the old name "gemini-sample-bridge", if any).
+              A server that is already running is left alone (stop it yourself).
+  -Status     Shows the task state, whether port 8766 is listening (and by which process), and the last
+              20 lines of logs\public-server.log.
+  -WorkspaceRoot <folder>
+              Folder for direct-edit mode (required with -Install, e.g. C:\workspace). Must exist at -Install.
+
+.EXAMPLE
+  .\autostart.ps1 -Install
+  .\autostart.ps1 -Status
+  .\autostart.ps1 -Uninstall
+#>
+[CmdletBinding()]
+param(
+    [switch] $Install,
+    [switch] $Uninstall,
+    [switch] $Status,
+    [string] $WorkspaceRoot = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+$Root = $PSScriptRoot
+$TaskName = 'gemini-local-agent-orchestrator'
+$LegacyTaskName = 'gemini-sample-bridge'   # name used by older versions of this script
+$StartScript = Join-Path $Root 'start-public.ps1'
+$Python = Join-Path $Root '.venv\Scripts\python.exe'
+$StorePath = Join-Path $Root '.private\public-config.dpapi'
+$LogDir = Join-Path $Root 'logs'
+$LogFile = Join-Path $LogDir 'public-server.log'
+$Port = 8766
+
+function Get-Listeners {
+    # Returns objects with Address / ProcessId / ProcessName for TCP listeners on $Port (empty if none).
+    $result = @()
+    try {
+        $conns = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+        foreach ($c in $conns) {
+            $procName = '?'
+            try { $procName = (Get-Process -Id $c.OwningProcess -ErrorAction Stop).ProcessName } catch { }
+            $result += [pscustomobject]@{
+                Address = "$($c.LocalAddress):$($c.LocalPort)"; ProcessId = $c.OwningProcess; ProcessName = $procName
+            }
+        }
+    } catch {
+        # Fallback when Get-NetTCPConnection is unavailable.
+        $lines = @(netstat -ano -p TCP 2>$null | Select-String -Pattern (":{0}\s+\S+\s+LISTENING\s+(\d+)" -f $Port))
+        foreach ($line in $lines) {
+            $parts = ($line.Line.Trim() -split '\s+')
+            $procId = [int]$parts[-1]
+            $procName = '?'
+            try { $procName = (Get-Process -Id $procId -ErrorAction Stop).ProcessName } catch { }
+            $result += [pscustomobject]@{ Address = $parts[1]; ProcessId = $procId; ProcessName = $procName }
+        }
+    }
+    return $result
+}
+
+$selected = @($Install, $Uninstall, $Status) | Where-Object { $_ }
+if (@($selected).Count -ne 1) {
+    Write-Host 'Usage: .\autostart.ps1 -Install -WorkspaceRoot C:\workspace | -Uninstall | -Status'
+    Write-Host '  (specify exactly one of -Install / -Uninstall / -Status; see Get-Help .\autostart.ps1 -Detailed)'
+    exit 2
+}
+
+if ($Install) {
+    if (-not (Test-Path -LiteralPath $StartScript -PathType Leaf)) { throw "start-public.ps1 not found: $StartScript" }
+    if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+        throw 'Python venv not found (.venv\Scripts\python.exe). Create it first (see README).'
+    }
+    if (-not (Test-Path -LiteralPath $StorePath -PathType Leaf)) {
+        throw 'No saved config (.private\public-config.dpapi). Run .\setup-public.ps1 first.'
+    }
+    if (-not $WorkspaceRoot) { throw '-WorkspaceRoot must not be empty.' }
+    $ws = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkspaceRoot)
+    if ($ws.Length -gt 3) { $ws = $ws.TrimEnd('\') }
+    if (-not (Test-Path -LiteralPath $ws -PathType Container)) { throw "WorkspaceRoot folder not found: $ws" }
+    if ($ws.Contains('"') -or $Root.Contains('"')) { throw 'Paths must not contain double quotes.' }
+    if (-not (Test-Path -LiteralPath $LogDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $LogDir | Out-Null
+    }
+
+    $user = "$env:USERDOMAIN\$env:USERNAME"
+    $arguments = ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -WorkspaceRoot "{1}" ' +
+                  '-EnableGpt -GptAutoStart -LogFile "{2}"') -f $StartScript, $ws, $LogFile
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments -WorkingDirectory $Root
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $trigger.Delay = 'PT30S'
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
+        -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $task = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
+        -Description 'gemini-local-agent-orchestrator public MCP server (start-public.ps1, direct-edit mode) at logon'
+    Register-ScheduledTask -TaskName $TaskName -InputObject $task -Force | Out-Null
+
+    Write-Host "Registered task '$TaskName' (runs at logon of $user, 30 s delay)."
+    if ($null -ne (Get-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue)) {
+        Write-Host "  WARNING   : a task with the old name '$LegacyTaskName' is also registered; both would start at logon." -ForegroundColor Yellow
+        Write-Host "              Remove it with: Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:`$false"
+    }
+    Write-Host "  workspace : $ws"
+    Write-Host "  log       : $LogFile"
+    Write-Host '  WARNING   : -GptAutoStart is on: GPT jobs start without approval and can read files outside the workspace.'
+    $listeners = @(Get-Listeners)
+    if ($listeners.Count -gt 0) {
+        Write-Host ("  Port {0} is already in use ({1})." -f $Port,
+            (($listeners | ForEach-Object { "$($_.ProcessName) pid $($_.ProcessId)" }) -join ', '))
+        Write-Host '  Stop that server before starting the task, or the task will fail to listen.'
+    }
+    Write-Host "Start it now : Start-ScheduledTask -TaskName $TaskName"
+    Write-Host 'Check        : .\autostart.ps1 -Status'
+    exit 0
+}
+
+if ($Uninstall) {
+    $removed = 0
+    foreach ($name in @($TaskName, $LegacyTaskName)) {
+        if ($null -eq (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)) { continue }
+        Unregister-ScheduledTask -TaskName $name -Confirm:$false
+        Write-Host "Removed task '$name'."
+        $removed++
+    }
+    if ($removed -eq 0) {
+        Write-Host "Task '$TaskName' is not registered."
+        exit 0
+    }
+    $listeners = @(Get-Listeners)
+    if ($listeners.Count -gt 0) {
+        Write-Host ("A server is still listening on port {0} ({1}); it was not stopped." -f $Port,
+            (($listeners | ForEach-Object { "$($_.ProcessName) pid $($_.ProcessId)" }) -join ', '))
+    }
+    exit 0
+}
+
+# -Status
+$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($null -eq $existing) {
+    Write-Host "Task      : '$TaskName' is not registered"
+} else {
+    $info = Get-ScheduledTaskInfo -TaskName $TaskName
+    Write-Host "Task      : $TaskName  state=$($existing.State)"
+    Write-Host ("  last run    : {0}  result=0x{1:X8}" -f $info.LastRunTime, [uint32]$info.LastTaskResult)
+    Write-Host "  next run    : $($info.NextRunTime)"
+    if ($existing.Actions.Count -gt 0) { Write-Host "  arguments   : $($existing.Actions[0].Arguments)" }
+}
+if ($null -ne (Get-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue)) {
+    Write-Host "Legacy    : a task with the old name '$LegacyTaskName' is still registered (remove it with -Uninstall)" -ForegroundColor Yellow
+}
+$listeners = @(Get-Listeners)
+if ($listeners.Count -eq 0) {
+    Write-Host "Port $Port : not listening"
+} else {
+    foreach ($l in $listeners) {
+        Write-Host "Port $Port : listening on $($l.Address)  ($($l.ProcessName) pid $($l.ProcessId))"
+    }
+}
+if (Test-Path -LiteralPath $LogFile -PathType Leaf) {
+    Write-Host "Log       : $LogFile (last 20 lines)"
+    Get-Content -LiteralPath $LogFile -Tail 20 -Encoding UTF8 | ForEach-Object { Write-Host "  $_" }
+} else {
+    Write-Host "Log       : $LogFile (not created yet)"
+}
+exit 0

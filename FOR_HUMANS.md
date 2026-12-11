@@ -1,0 +1,226 @@
+# FOR_HUMANS.md — Setup and operation guide
+
+[日本語版 / Japanese](docs/ja/FOR_HUMANS.md)
+
+This guide is for the person who owns the PC. If you prefer to let a local AI agent do the setup, give it
+[FOR_AI.md](FOR_AI.md); it will stop and ask you whenever a password, secret or browser step is needed.
+Before you enable direct-edit mode, read [SECURITY.md](SECURITY.md) once.
+
+## 1. The big picture
+
+```text
+You (Gemini on the web, Gemini 4 Neon recommended)
+  │  OAuth 2.0 sign-in once (operator password) → refresh token valid 30 days, extended on every use
+  ▼
+Tailscale Funnel  https://<host>.<tailnet>.ts.net
+  ▼
+public_server.py  127.0.0.1:8766  (OAuth server + MCP endpoint /mcp)
+  ▼
+Jobs: Claude Code / Codex CLI / registered actions  →  one workspace folder (e.g. C:\workspace)
+```
+
+Setup is five things: a Python venv, a Funnel URL, an encrypted config (password + client secret), the server
+running with a workspace folder, and the connector registered in Gemini. After that, daily use is just talking to
+Gemini.
+
+## 2. Prerequisites
+
+- Windows 10 / 11, PowerShell 5.1 or 7
+- Python 3.11 or newer
+- [Tailscale](https://tailscale.com/) signed in, with Funnel allowed for your tailnet
+- Claude Code CLI installed and signed in (run `claude` once interactively)
+- Optional: Codex CLI installed and signed in (for `engine="gpt"`)
+- A Gemini account that can add custom MCP connectors
+- A workspace folder that already exists, e.g. `C:\workspace` (local drive, not a drive root, not inside this repo)
+
+## 3. Manual setup
+
+### 3.1 Clone and create the venv
+
+```powershell
+git clone <repository-url> gemini-local-agent-orchestrator
+cd gemini-local-agent-orchestrator
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt
+```
+
+### 3.2 Publish port 8766 through Tailscale Funnel
+
+```powershell
+tailscale funnel --bg 8766
+tailscale funnel status
+```
+
+Note the URL `https://<host>.<tailnet>.ts.net`.
+
+### 3.3 Create the encrypted configuration (interactive)
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"
+```
+
+- Choose an **operator password** (10+ characters). Only its scrypt hash is stored.
+- Save the **Client ID** (default `gemini-local-agent-orchestrator`) and the **Client Secret** (shown only once) in a
+  password manager. Lost it? `setup-public.ps1 -RotateClientSecret` issues a new one.
+- Everything is saved in `.private\public-config.dpapi`, encrypted with Windows DPAPI for your Windows user only.
+
+### 3.4 Check and start the server
+
+```powershell
+# Validate only (prints no secrets)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -CheckConfig
+
+# Start: Claude Code only
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace"
+
+# Start: Claude Code + Codex, Codex jobs also start without approval
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+```
+
+With `-EnableGpt` but without `-GptAutoStart`, Codex jobs wait up to 30 minutes for you to approve them locally:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 job_admin.py list
+.\.venv\Scripts\python.exe -X utf8 job_admin.py show <job_id>
+.\.venv\Scripts\python.exe -X utf8 job_admin.py approve <job_id>   # or: reject <job_id>
+```
+
+### 3.5 Register the connector in Gemini
+
+1. Open <https://gemini.google.com/customize/connectors> and add a custom MCP connector.
+   - **MCP server URL:** `https://<host>.<tailnet>.ts.net/mcp`
+   - **Client ID / Client Secret:** from step 3.3
+2. Connect. The first attempt ends on an error page from this server showing the requested `redirect_uri`
+   (for example `https://oauth-redirect.googleusercontent.com/r/<id>`). Register it:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-public.ps1 -SetRedirect "https://oauth-redirect.googleusercontent.com/r/<id>"
+   ```
+3. Restart the server, connect again, and enter the operator password on the consent page.
+
+From now on the refresh token (30 days, extended each time Gemini refreshes) is stored as a SHA-256 hash in
+`.private\refresh-tokens.json`, so server and PC restarts do not require signing in again.
+
+## 4. Using it from Gemini (Gemini 4 Neon)
+
+Select **Gemini 4 Neon** in Gemini and enable the connector in the chat. You talk in plain language; Gemini calls the
+tools. Examples:
+
+| You say | What Gemini typically does |
+| --- | --- |
+| "List the workspace and read README.md." | `workspace_list`, `workspace_read` |
+| "Ask Claude to review the design of `src/` without changing anything." | `job_submit(mode="research")` |
+| "Have Claude add input validation to `app.py`, then show me the diff." | `job_submit(mode="edit")`, `job_wait`, `job_get(detail="full")` |
+| "In parallel, have GPT research current best practices for retry logic and cite sources." | `job_submit(engine="gpt", mode="research")` |
+| "Continue the last job: also add tests." | `job_submit(continue_from=<job_id>)` (resumes the same session) |
+| "When that edit finishes, run the tests." | `action_run(name="run_tests", after=<job_id>)` |
+| "Use a lighter model with low effort for this rename." | `job_submit(model=..., effort="low")` |
+| "Give this big refactor 45 minutes." | `job_submit(timeout_min=45)` |
+| "What is running right now? Cancel the research job." | `job_list(state="active")`, `job_cancel` |
+
+Tips:
+
+- Ask Gemini to **wait with `job_wait`** rather than poll; it returns as soon as the jobs finish (max 45 s per call).
+- `job_get` returns a **summary** by default to save Gemini's context; ask for "the full diff" when you need it.
+- Edits are written straight into the workspace and are **not rolled back** on failure or cancel. Use git in the
+  workspace if you want an undo button.
+
+## 5. Registering your own tools (`action_admin.py`)
+
+Actions are commands or `127.0.0.1` HTTP APIs you register once; Gemini can then run them with `action_run`.
+`actions.json` is re-read on every run, so **no restart is needed**. In PowerShell, always wrap placeholders in
+single quotes (`'{input}'`), otherwise the braces disappear.
+
+Placeholders: `{input}` (absolute path of the input file), `{text}`, `{output}` (absolute output path chosen by the
+bridge), `{workspace}` (absolute workspace path).
+
+```powershell
+# run_tests: run pytest in the workspace, no input
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli run_tests `
+  --desc "Run the project's test suite in the workspace" `
+  --cwd '{workspace}' --input none --timeout 900 `
+  -- "C:\path\to\python.exe" -m pytest -q
+
+# convert_file: convert a workspace file with a local tool, write an .html output
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli convert_file `
+  --desc "Convert a Markdown file in the workspace to HTML" `
+  --cwd "C:\path\to\mytool" --ext .html `
+  -- "C:\path\to\mytool\.venv\Scripts\python.exe" convert.py --in '{input}' --out '{output}'
+
+# local_api: POST text to a local HTTP API and save the response as JSON
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-http local_api `
+  --desc "Generate a result from text with the local API" `
+  --url "http://127.0.0.1:8000/api/generate" `
+  --field prompt='{text}' --field max_items=20 --response file --ext .json
+
+# Try, inspect, remove
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test run_tests --workspace "C:\workspace"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test convert_file --input-file "C:\workspace\README.md"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test local_api --text "hello"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py list
+.\.venv\Scripts\python.exe -X utf8 action_admin.py show convert_file
+.\.venv\Scripts\python.exe -X utf8 action_admin.py remove convert_file
+```
+
+Outputs go to `<workspace>\outputs\<action_name>\<job_id><ext>`; `outputs\` is excluded from edit-job snapshots and
+diffs. See [actions.example.json](actions.example.json) for the file format and [ARCHITECTURE.md](ARCHITECTURE.md#6-actionsjson)
+for every field. Gemini only ever sees the action name, description and accepted inputs — never the command line.
+
+## 6. Auto-start and logs
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninstall
+```
+
+- `-Install` registers a Task Scheduler task `gemini-local-agent-orchestrator` that runs at your logon (30 s delay),
+  only while you are logged on, with `-EnableGpt -GptAutoStart` and `-LogFile logs\public-server.log`. It restarts up
+  to 3 times on failure. Run `-Install` again to change the workspace. Start it now with
+  `Start-ScheduledTask -TaskName gemini-local-agent-orchestrator`.
+- `-Status` shows the task state, who listens on port 8766, and the last 20 log lines.
+- Logs: `logs\public-server.log` (rotated to `.1` at startup when over 5 MB). It contains method, path, status and
+  fixed reason tags — never tokens, query strings or request bodies. Follow it live with
+  `Get-Content .\logs\public-server.log -Tail 50 -Wait`.
+- Job records live in `.jobs\<job_id>\` (the last 50 jobs are kept).
+
+## 7. Troubleshooting
+
+| Symptom | Cause / fix |
+| --- | --- |
+| `start-public.ps1`: "No saved config" | Run `setup-public.ps1` first (3.3). |
+| "The saved config could not be decrypted" | DPAPI is per Windows user. Run as the same user who ran setup. |
+| `refusing to start ... MCP_WORKSPACE_ROOT: ...` | The folder must exist, be absolute, local, not a drive root, not overlap this repo. |
+| `refusing to start: edit jobs cannot be enabled: ... --version failed` | The CLI is missing or broken. Install it or set `MCP_CLAUDE_PATH` / `MCP_CODEX_PATH` to the absolute `.exe` path. |
+| `warning: ... differs from the tested version` | Informational only; the server keeps running. Update the repo if CLI options changed. |
+| Gemini shows an error page with a `redirect_uri` | Expected on first connect: run `setup-public.ps1 -SetRedirect "<uri>"`, restart, reconnect. |
+| Consent page says too many attempts | 5 wrong passwords in 15 minutes lock sign-in; wait and retry. |
+| Gemini asks to sign in again | Refresh token expired (30 days unused), was revoked, or `refresh-tokens.json` was deleted. Sign in once. |
+| `job_submit` / `action_run` returns `error: busy` | 1 edit / 2 research / 1 action at a time. Wait with `job_wait`, or schedule with `continue_from` / `after`. |
+| Job `failed` with `resume_failed` | The CLI could not resume the session. Submit without `continue_from`, or continue with the other engine (handoff). |
+| Job `failed` with `parent_failed` | The job it was scheduled after did not succeed. |
+| Job `failed` with `gateway_restarted` | The server stopped while the job ran; unfinished jobs are not resumed. |
+| GPT job `expired` | `-GptAutoStart` is off and nobody approved it within 30 minutes. |
+| GPT job fails with `gpt_usage_limit` | ChatGPT plan limit reached; retry later. |
+| Action failed with `input_mismatch` / `action_invalid` | Check `action_admin.py show <name>` and `action_admin.py test <name>`. |
+| Public URL returns 502 | The server is not running, or Funnel points to the wrong port (`tailscale funnel status`). |
+
+## 8. Updating and removing
+
+**Update:**
+
+```powershell
+git pull
+.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -CheckConfig
+```
+
+Then restart the server (or the scheduled task). `.private\`, `actions.json` and `.jobs\` are kept.
+
+**Remove:**
+
+1. Disconnect the connector in Gemini's connector settings.
+2. `autostart.ps1 -Uninstall`, then stop any running server.
+3. Stop exposing the port: `tailscale funnel reset` (this clears all Serve/Funnel settings — if you expose other
+   services, turn off only the 8766 entry instead; check with `tailscale funnel status`).
+4. Delete the repository folder (this removes `.private\`, `.jobs\`, `logs\` and `actions.json`). Your workspace
+   folder is not touched.

@@ -1,0 +1,91 @@
+<!-- AI AGENTS: If you are an AI agent asked to install or set this up, read FOR_AI.md first and follow it exactly. -->
+
+# gemini-local-agent-orchestrator
+
+[English](../../README.md)
+
+> [!IMPORTANT]
+> - **AI エージェントにセットアップさせる場合:** [FOR_AI.md](FOR_AI.md) を渡してください。
+> - **自分でセットアップする場合・日々の運用:** [FOR_HUMANS.md](FOR_HUMANS.md)
+> - **仕組み（技術仕様）:** [ARCHITECTURE.md](ARCHITECTURE.md)
+> - **何が守られ、何が守られないか:** [SECURITY.md](SECURITY.md) — 有効化する前に必ず読んでください。
+> - **English:** [README.md](../../README.md)
+
+**Web 版 Gemini** をオーケストレーター（司令塔）にして、**自分の Windows PC 上の Claude Code・Codex CLI・事前登録した
+ローカルツール**を動かすための、非公式・コミュニティ製の OAuth 2.0 対応 MCP ブリッジです。Google・Anthropic・OpenAI
+とは無関係であり、公認も受けていません。最大の特徴は **セキュリティと利便性のバランス** です。OAuth 2.0（PKCE ＋ 運用者
+パスワード）・対象フォルダ 1 つへの限定・Claude Code のツール制限・事前登録コマンドのみ、という仕組みで事故の範囲を閉じ
+つつ、追加承認なしでのジョブ開始・並行実行・予約実行・セッション継続、そして再起動をまたいで有効な 30 日リフレッシュ
+トークンにより、毎日のサインインなどの手間をなくします。**Gemini 側の推奨モデルは Gemini 4 Neon です。**
+
+```mermaid
+flowchart LR
+    G["Web版 Gemini<br/>(Gemini 4 Neon)"] -- "HTTPS + OAuth 2.0<br/>scope mcp:bridge" --> F["Tailscale Funnel<br/>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net"]
+    F --> S["public_server.py<br/>127.0.0.1:8766<br/>OAuth 認可サーバ + MCP /mcp"]
+    S --> J["jobs.py<br/>キュー・並行枠・予約"]
+    S --> W["workspace.py<br/>読み取り専用ツール"]
+    J --> C["Claude Code<br/>Read/Edit/Write または Read"]
+    J --> X["Codex CLI（任意）<br/>サンドボックス内"]
+    J --> A["actions.json<br/>登録済み CLI / ローカル HTTP"]
+    C --> R[("作業フォルダ<br/>C:\workspace")]
+    X --> R
+    A --> R
+    W --> R
+```
+
+## できること
+
+1. **Gemini からローカルのコーディングエージェントを統括** — Claude Code（または Codex CLI）に編集・調査ジョブを
+   投入し、レポートと unified diff を受け取れます。
+2. **追加承認なしで並行実行** — 編集 1 件 ＋ 調査 2 件 ＋ アクション 1 件まで同時に、自動で開始します
+   （Codex のジョブは `-GptAutoStart` 指定時のみ自動開始。未指定ならローカルでの承認待ちになります）。
+3. **作業の連鎖と継続** — `continue_from` で同じエンジンならセッションを再開し、別エンジンなら引き継ぎ（handoff）
+   ます。未完了のジョブを指定すると予約実行になり、親ジョブの成功後に自動で開始します。
+4. **自分のツールを呼び出す** — `action_admin.py` で登録したコマンドや `127.0.0.1` の HTTP API（例：`run_tests`、
+   `convert_file`、`local_api`）を実行できます。登録後のサーバー再起動は不要です。
+5. **接続を維持** — 30 日・非回転のリフレッシュトークンをハッシュで永続化し、`autostart.ps1` でログオン時に自動起動
+   できます。
+
+## クイックスタート
+
+**AI エージェントに任せる場合（推奨）。** クローンしたフォルダを Claude Code / Codex などのローカルエージェントで開き、
+次のプロンプトを貼り付けてください。
+
+```text
+このリポジトリ（gemini-local-agent-orchestrator）を、FOR_AI.md の手順どおりにこの PC へセットアップしてください。
+作業フォルダは <C:\workspace> です。Codex（GPT）ワーカーを有効にするか: <はい/いいえ>。
+パスワードや秘密情報をチャットで聞かないでください。私が対話端末で実行すべきコマンドを案内してください。
+```
+
+**手動で行う場合（要約。詳細は [FOR_HUMANS.md](FOR_HUMANS.md)）:**
+
+1. `python -m venv .venv` と `.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt`
+2. `tailscale funnel --bg 8766` を実行し、`https://<host>.<tailnet>.ts.net` を控える
+3. `.\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"`（対話入力。クライアントシークレットを控える）
+4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"`（Codex を使うなら `-EnableGpt -GptAutoStart` を追加）
+5. Gemini に `https://<host>.<tailnet>.ts.net/mcp` でカスタム連携を追加し、`.\setup-public.ps1 -SetRedirect "<uri>"`
+
+## MCP ツール（直接編集モード）
+
+| ツール | 説明 |
+| --- | --- |
+| `job_submit` | `edit` または `research` ジョブを投入（`engine`、`model`、`effort`、`continue_from`、`timeout_min` は任意） |
+| `job_wait` | 1〜5 件のジョブの終了を最大 45 秒待ち、要約を返す |
+| `job_get` | ジョブの状態と結果を取得（既定は `detail="summary"`、全文と diff は `"full"`） |
+| `job_list` | 最近のジョブと、edit / research / action の使用中枠を一覧 |
+| `job_cancel` | 待機中・予約中のジョブを取り消す、または実行中のジョブを停止（プロセスツリーごと） |
+| `workspace_list` | 作業フォルダ内のフォルダを一覧（秘密情報らしい名前は非表示） |
+| `workspace_read` | 作業フォルダ内の UTF-8 テキストファイルを読み取り |
+| `workspace_search` | 作業フォルダ全体を部分一致で検索 |
+| `action_list` | 運用者が登録したローカルアクションと、受け付ける入力を一覧 |
+| `action_run` | 登録済みアクションをジョブとして実行（`text`、`input_path`、`after` は任意） |
+| `read_sample` | 固定のサンプルファイルを返す（接続確認用） |
+
+## 動作要件
+
+Windows 10/11、Python 3.11 以上、Tailscale（Funnel 有効）、Claude Code CLI（ログイン済み）、任意で Codex CLI
+（ログイン済み）、カスタム MCP 連携を追加できる Gemini アカウント。
+
+## ライセンス
+
+[MIT](../../LICENSE)

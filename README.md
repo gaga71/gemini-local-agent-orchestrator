@@ -1,0 +1,90 @@
+<!-- AI AGENTS: If you are an AI agent asked to install or set this up, read FOR_AI.md first and follow it exactly. -->
+
+# gemini-local-agent-orchestrator
+
+[日本語版 / Japanese](docs/ja/README.md)
+
+> [!IMPORTANT]
+> - **Setting this up with an AI agent?** Give it [FOR_AI.md](FOR_AI.md).
+> - **Setting it up yourself / day-to-day use:** [FOR_HUMANS.md](FOR_HUMANS.md)
+> - **How it works (spec):** [ARCHITECTURE.md](ARCHITECTURE.md)
+> - **What is protected and what is not:** [SECURITY.md](SECURITY.md) — read this before enabling it.
+> - **日本語:** [docs/ja/README.md](docs/ja/README.md)
+
+An unofficial, community-built OAuth 2.0 MCP bridge that lets **Gemini on the web** act as the orchestrator for
+**Claude Code, Codex CLI and pre-registered local tools on your own Windows PC**. It is not affiliated with or
+endorsed by Google, Anthropic or OpenAI. Its whole point is a **balance between security and convenience**: the blast
+radius is closed off by OAuth 2.0 (PKCE + operator password), a single target folder, restricted Claude Code tools
+and pre-registered commands only — while the daily friction disappears: jobs start without extra approval, run in
+parallel, can be scheduled and continued across sessions, and a 30-day refresh token survives restarts so you do
+not sign in again every day. **Recommended model on the Gemini side: Gemini 4 Neon.**
+
+```mermaid
+flowchart LR
+    G["Gemini on the web<br/>(Gemini 4 Neon)"] -- "HTTPS + OAuth 2.0<br/>scope mcp:bridge" --> F["Tailscale Funnel<br/>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net"]
+    F --> S["public_server.py<br/>127.0.0.1:8766<br/>OAuth AS + MCP /mcp"]
+    S --> J["jobs.py<br/>queue · slots · schedule"]
+    S --> W["workspace.py<br/>read-only tools"]
+    J --> C["Claude Code<br/>Read/Edit/Write or Read"]
+    J --> X["Codex CLI (optional)<br/>sandboxed"]
+    J --> A["actions.json<br/>registered CLI / local HTTP"]
+    C --> R[("Workspace folder<br/>C:\workspace")]
+    X --> R
+    A --> R
+    W --> R
+```
+
+## What it can do
+
+1. **Orchestrate local coding agents from Gemini** — submit edit or research jobs to Claude Code (or Codex CLI) and
+   get back a report plus a unified diff.
+2. **Run in parallel with no extra approval** — 1 edit + 2 research + 1 action job at a time, started automatically
+   (Codex jobs too when `-GptAutoStart` is set; otherwise they wait for local approval).
+3. **Chain and continue work** — `continue_from` resumes the same session (same engine) or hands off to the other
+   engine; continuing an unfinished job schedules it to start when the parent succeeds.
+4. **Call your own tools** — commands and `127.0.0.1` HTTP APIs registered with `action_admin.py` (e.g. `run_tests`,
+   `convert_file`, `local_api`), with no server restart needed.
+5. **Stay connected** — 30-day non-rotating refresh tokens persisted as hashes, plus `autostart.ps1` for logon start.
+
+## Quick start
+
+**With an AI agent (recommended).** Open the cloned folder in Claude Code / Codex / another local agent and paste:
+
+```text
+Set up this repository (gemini-local-agent-orchestrator) on this PC by following FOR_AI.md exactly.
+The workspace folder is <C:\workspace>. Enable the Codex (GPT) worker: <yes/no>.
+Never ask me for passwords or secrets in chat; tell me which commands to run myself in an interactive terminal.
+```
+
+**Manually (summary — full steps in [FOR_HUMANS.md](FOR_HUMANS.md)):**
+
+1. `python -m venv .venv` and `.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt`
+2. `tailscale funnel --bg 8766` and note `https://<host>.<tailnet>.ts.net`
+3. `.\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"` (interactive; note the client secret)
+4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"` (add `-EnableGpt -GptAutoStart` for Codex)
+5. Add a custom connector in Gemini with `https://<host>.<tailnet>.ts.net/mcp`, then `.\setup-public.ps1 -SetRedirect "<uri>"`
+
+## MCP tools (direct-edit mode)
+
+| Tool | Description |
+| --- | --- |
+| `job_submit` | Submit an `edit` or `research` job (`engine`, `model`, `effort`, `continue_from`, `timeout_min` optional) |
+| `job_wait` | Wait up to 45 s for 1–5 jobs to finish; returns their summaries |
+| `job_get` | Get a job's state and result (`detail="summary"` by default, `"full"` for full report and diff) |
+| `job_list` | List recent jobs and the edit / research / action slots in use |
+| `job_cancel` | Cancel a pending / scheduled job or stop a running one (whole process tree) |
+| `workspace_list` | List a folder in the workspace (sensitive names hidden) |
+| `workspace_read` | Read a UTF-8 text file in the workspace |
+| `workspace_search` | Plain substring search across the workspace |
+| `action_list` | List the operator-registered local actions and the inputs they take |
+| `action_run` | Run a registered action as a job (`text`, `input_path`, `after` optional) |
+| `read_sample` | Return a fixed sample file (connection check) |
+
+## Requirements
+
+Windows 10/11, Python 3.11+, Tailscale (Funnel enabled), Claude Code CLI (signed in), optionally Codex CLI (signed
+in), and a Gemini account that can add custom MCP connectors.
+
+## License
+
+[MIT](LICENSE)

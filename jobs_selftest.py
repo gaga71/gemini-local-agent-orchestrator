@@ -1,0 +1,1632 @@
+#!/usr/bin/env python3
+"""編集ジョブ機構の自己テスト (jobs.py / approval.json の記録 / public_server.py の jobs 部分)。
+
+* 実際の Claude Code は起動しない。Python で書いた偽 CLI を、本番と同じ SubprocessLauncher
+  (Job Object・一時停止起動・stdin・出力上限・kill) 経由で起動して検証する。
+* 作業はすべて一時フォルダで行う。実際の .jobs・実設定・実シークレットには触れない。
+* Windows 専用 (Job Object を使うため)。所要時間は数十秒。
+
+usage: python jobs_selftest.py
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+import jobs
+import server as core
+import workspace
+
+_results: List[bool] = []
+
+
+def check(name: str, ok: Any, detail: Any = None) -> None:
+    _results.append(bool(ok))
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok or detail is None else f" -> {detail}"), flush=True)
+
+
+# 偽 CLI。stdin の指示文に含まれるキーワードで動作を変え、最後に claude --output-format json 形式の結果を出す。
+FAKE_CLI = r'''
+import json, os, subprocess, sys, time
+text = sys.stdin.buffer.read().decode("utf-8")
+result = "fake worker finished"
+model = "claude-opus-5-5"
+subtype = "success"
+if "SURROGATE" in text:
+    result = "bad \ud800 text"
+    subtype = "success\udc80"
+if "EDIT" in text:
+    with open("sample.txt", "a", encoding="utf-8", newline="\n") as f:
+        f.write("line added by fake worker\n")
+if "INFO" in text:
+    result = json.dumps({"env": sorted(os.environ), "cwd": os.path.basename(os.getcwd()), "instruction": text})
+if "BASE" in text:
+    with open(os.path.join("..", "base", "sample.txt"), "a", encoding="utf-8") as f:
+        f.write("tampered\n")
+if "OUTSIDE" in text:
+    with open(os.path.join("..", "extra.txt"), "w", encoding="utf-8") as f:
+        f.write("written outside the work folder\n")
+if "LINK" in text:
+    os.link("sample.txt", "linked.txt")
+if "WRONGMODEL" in text:
+    model = "some-other-model"
+if "SPAWN" in text:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    with open("child.pid", "w", encoding="ascii") as f:
+        f.write(str(child.pid))
+if "FLOOD" in text:
+    sys.stdout.write("x" * (3 * 1024 * 1024))
+    sys.stdout.flush()
+if "SLEEP" in text:
+    time.sleep(600)
+if "FAIL" in text:
+    print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                      "result": "failed on purpose"}))
+    sys.exit(1)
+print(json.dumps({"type": "result", "subtype": subtype, "is_error": False, "num_turns": 1,
+                  "duration_ms": 5, "result": result, "modelUsage": {model: {}}}))
+'''
+
+# 直接編集モードの新機能 (並行実行・continue_from・調査・model / effort) 用の偽 Claude / 偽 Codex。
+# 本番の claude_argv() / codex_argv() が組み立てた引数をそのまま受け取り (session_launcher)、受け取った argv と
+# stdin を結果に入れて返す。stdin に "WAIT:<名前>" があれば、この偽 CLI と同じフォルダに <名前>.go ができるまで待つ。
+FAKE_SESSION_CLAUDE = r'''
+import json, os, sys, time, uuid
+args = sys.argv[1:]
+text = sys.stdin.buffer.read().decode("utf-8")
+def opt(name):
+    return args[args.index(name) + 1] if name in args[:-1] else None
+if "WAIT:" in text:
+    flag = os.path.join(os.path.dirname(os.path.abspath(__file__)), text.split("WAIT:", 1)[1].split()[0] + ".go")
+    deadline = time.time() + 120
+    while not os.path.exists(flag) and time.time() < deadline:
+        time.sleep(0.05)
+if "NOSESSION" in text and opt("--resume"):
+    sys.stderr.write("No conversation found with session ID: " + opt("--resume") + "\n")
+    sys.exit(1)
+if "EDIT" in text and opt("--tools") != "Read":
+    with open("notes.txt", "a", encoding="utf-8", newline="\n") as f:
+        f.write("edited by fake claude\n")
+session = opt("--resume") or opt("--session-id") or str(uuid.uuid4())
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "duration_ms": 5,
+                  "result": json.dumps({"argv": args, "stdin": text}), "session_id": session,
+                  "modelUsage": {opt("--model") or "unknown": {}}}))
+'''
+
+FAKE_SESSION_CODEX = r'''
+import json, os, sys, time, uuid
+args = sys.argv[1:]
+text = sys.stdin.buffer.read().decode("utf-8")
+def emit(obj):
+    sys.stdout.buffer.write((json.dumps(obj) + "\n").encode("ascii"))
+    sys.stdout.buffer.flush()
+resumed = args[:2] == ["exec", "resume"]
+emit({"type": "thread.started", "thread_id": args[-2] if resumed else str(uuid.uuid4())})
+emit({"type": "turn.started"})
+if "WAIT:" in text:
+    flag = os.path.join(os.path.dirname(os.path.abspath(__file__)), text.split("WAIT:", 1)[1].split()[0] + ".go")
+    deadline = time.time() + 120
+    while not os.path.exists(flag) and time.time() < deadline:
+        time.sleep(0.05)
+if "EDIT" in text and 'sandbox_mode="workspace-write"' in args:
+    with open("notes.txt", "a", encoding="utf-8", newline="\n") as f:
+        f.write("edited by fake codex\n")
+emit({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message",
+                                         "text": json.dumps({"argv": args, "stdin": text})}})
+emit({"type": "turn.completed", "usage": {}})
+'''
+
+# ゲートウェイ側の環境にだけ置く目印。ワーカーへ継承されないことを確認する。
+CANARY_ENV = {"MCP_OAUTH_CLIENT_SECRET_SHA256": "selftest-canary", "ANTHROPIC_API_KEY": "selftest-canary"}
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.CloseHandle.restype = wintypes.BOOL
+
+
+def pid_exited(pid: Optional[int], wait_ms: int = 10000) -> bool:
+    if not pid:
+        return False
+    handle = _k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return True  # もう存在しない
+    try:
+        return _k32.WaitForSingleObject(handle, wait_ms) == 0
+    finally:
+        _k32.CloseHandle(handle)
+
+
+def wait_pid(path: Path, timeout: float = 30.0) -> Optional[int]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with contextlib.suppress(OSError, ValueError):
+            text = path.read_text(encoding="ascii").strip()
+            if text:
+                return int(text)
+        time.sleep(0.1)
+    return None
+
+
+def tool(jm: jobs.JobManager, name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    res = jm.call_tool(name, args)
+    return json.loads(res["content"][0]["text"]), bool(res.get("isError"))
+
+
+def submit(jm: jobs.JobManager, text: str) -> Tuple[str, bool, Dict[str, Any]]:
+    payload, is_error = tool(jm, "job_submit", {"instruction": text})
+    return str(payload.get("job_id") or ""), is_error, payload
+
+
+def get(jm: jobs.JobManager, job_id: str) -> Dict[str, Any]:
+    """job_get の全文。直接編集モードの MCP は既定で要約を返すので detail="full" を明示する
+    (dummy モードの job_get は detail を受け付けない)。"""
+    args: Dict[str, Any] = {"job_id": job_id}
+    if jm.workspace_root is not None:
+        args["detail"] = "full"
+    return tool(jm, "job_get", args)[0] if job_id else {}
+
+
+def decide(jm: jobs.JobManager, job_id: str, decision: str = "approve", sha: Optional[str] = None) -> None:
+    """job_admin.py approve / reject と同じ記録 (approval.json) を書く。"""
+    if not job_id:
+        return
+    rec = jobs.read_json(jm.root / job_id / "job.json") or {}
+    jobs.write_decision(jm.root / job_id, job_id, decision, sha or str(rec.get("instruction_sha256")))
+
+
+def wait_for(jm: jobs.JobManager, job_id: str, states: Any, timeout: float = 60.0) -> Dict[str, Any]:
+    deadline = time.time() + timeout
+    info = get(jm, job_id)
+    while job_id and info.get("state") not in states and time.time() < deadline:
+        time.sleep(0.1)
+        info = get(jm, job_id)
+    return info
+
+
+def invalid_params(fn: Callable[[], Any]) -> bool:
+    try:
+        fn()
+    except core.JsonRpcError as exc:
+        return exc.code == core.INVALID_PARAMS
+    return False
+
+
+def has_report(jm: jobs.JobManager, job_id: str) -> bool:
+    return bool(job_id) and (jm.root / job_id / "report").exists()
+
+
+def opt(argv: Any, flag: str) -> Optional[str]:
+    """argv の flag の次の値 (無ければ None)。"""
+    items = [str(a) for a in (argv or [])]
+    return items[items.index(flag) + 1] if flag in items[:-1] else None
+
+
+def session_launcher(fake: Path, builder: Callable[..., List[str]]) -> jobs.SubprocessLauncher:
+    """本番の argv 組み立て (builder = jobs.claude_argv / jobs.codex_argv) を使い、実行ファイルの部分だけを
+    偽 CLI (python -I fake) に差し替えたランチャー。"""
+    base = [sys.executable, "-I", str(fake)]
+
+    def build(task: str, session_id: Optional[str], resume: bool, model: Optional[str],
+              effort: Optional[str]) -> List[str]:
+        return [*base, *builder("worker", task, session_id, resume, model, effort)[1:]]
+
+    return jobs.SubprocessLauncher(base, jobs.build_child_env(os.environ), argv_builder=build)
+
+
+def worker_call(info: Dict[str, Any]) -> Dict[str, Any]:
+    """偽 CLI (FAKE_SESSION_*) が結果に入れた {"argv": [...], "stdin": "..."}。"""
+    text = str((info.get("report") or {}).get("result") or "").split("\n\n---\n")[0]
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+class NeverLauncher:
+    """呼ばれたら失敗を記録するだけのランチャー (create_app がランナーを起動しないことの確認用)。"""
+
+    called = False
+
+    def start(self, cwd: Path, stdin_data: bytes) -> Any:
+        NeverLauncher.called = True
+        raise RuntimeError("the runner must not run in this test")
+
+
+class RecordingLauncher:
+    """本物のランチャーを包み、起動したプロセスを記録する (後始末の確認用)。"""
+
+    def __init__(self, inner: jobs.SubprocessLauncher) -> None:
+        self.inner = inner
+        self.started: List[Any] = []
+
+    def start(self, cwd: Path, stdin_data: bytes) -> Any:
+        proc = self.inner.start(cwd, stdin_data)
+        self.started.append(proc)
+        return proc
+
+
+# ---------------------------------------------------------------------------
+
+def check_static() -> None:
+    _, payload = core.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    names = [t["name"] for t in (payload or {}).get("result", {}).get("tools", [])]
+    check("local server.py: tools/list == [read_sample] (no job tools)", names == ["read_sample"], names)
+    _, payload = core.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                      "params": {"name": "job_submit", "arguments": {"instruction": "x"}}})
+    check("local server.py: job_submit is an unknown tool",
+          (payload or {}).get("error", {}).get("code") == core.INVALID_PARAMS, payload)
+
+    props = {t["name"]: set(t["inputSchema"]["properties"]) for t in jobs.JOB_TOOLS}
+    check("job tool schemas take only instruction / job_id / job_list's state + limit (no path, cwd, model, argv, "
+          "env, shell)",
+          props == {"job_submit": {"instruction"}, "job_get": {"job_id"}, "job_cancel": {"job_id"},
+                    "job_list": {"state", "limit"}}
+          and all(t["inputSchema"].get("additionalProperties") is False for t in jobs.JOB_TOOLS), props)
+
+    direct = {t["name"]: t for t in jobs.job_tools(True)}
+    sub = direct.get("job_submit", {}).get("inputSchema", {})
+    sub_props = sub.get("properties", {})
+    check("direct-mode job_submit schema: instruction + mode (edit / research) / continue_from / model (pattern, "
+          "max 64) / effort (low..max) / timeout_min (1-60); no engine without GPT",
+          list(direct) == ["job_submit", "job_get", "job_cancel", "job_list", "job_wait"]
+          and set(sub_props) == {"instruction", "mode", "continue_from", "model", "effort", "timeout_min"}
+          and sub_props["mode"].get("enum") == ["edit", "research"]
+          and sub_props["effort"].get("enum") == list(jobs.EFFORTS) == ["low", "medium", "high", "xhigh", "max"]
+          and sub_props["model"].get("pattern") == jobs.MODEL_PATTERN and sub_props["model"].get("maxLength") == 64
+          and sub_props["timeout_min"].get("type") == "integer" and sub_props["timeout_min"].get("minimum") == 1
+          and sub_props["timeout_min"].get("maximum") == jobs.TIMEOUT_MIN_MAX == 60
+          and sub.get("additionalProperties") is False and sub.get("required") == ["instruction"], sorted(sub_props))
+    submit_desc = direct.get("job_submit", {}).get("description", "")
+    check("direct-mode job_submit / model / effort descriptions ask the client to switch model / effort flexibly "
+          "(the model the user names, otherwise by task weight)",
+          "user names a different model" in submit_desc and "simple tasks" in submit_desc
+          and "specific model" in sub_props.get("model", {}).get("description", "")
+          and "light tasks" in sub_props.get("effort", {}).get("description", ""), submit_desc)
+    get_schema = direct.get("job_get", {}).get("inputSchema", {})
+    wait_schema = direct.get("job_wait", {}).get("inputSchema", {})
+    wait_props = wait_schema.get("properties", {})
+    check("direct-mode job_get takes detail (summary default / full); job_wait takes job_ids (1-5 job_ids) + "
+          "timeout_sec (0-45, default 30); dummy JOB_TOOLS unchanged (no detail, no job_wait)",
+          set(get_schema.get("properties", {})) == {"job_id", "detail"}
+          and get_schema["properties"]["detail"].get("enum") == ["summary", "full"]
+          and get_schema["properties"]["detail"].get("default") == "summary"
+          and set(wait_props) == {"job_ids", "timeout_sec"} and wait_schema.get("required") == ["job_ids"]
+          and wait_props["job_ids"].get("minItems") == 1 and wait_props["job_ids"].get("maxItems") == jobs.WAIT_MAX_IDS
+          and wait_props["job_ids"].get("items", {}).get("pattern") == "^[0-9a-f]{32}$"
+          and wait_props["timeout_sec"].get("maximum") == jobs.WAIT_MAX_SEC == 45
+          and wait_props["timeout_sec"].get("default") == jobs.WAIT_DEFAULT_SEC
+          and wait_schema.get("additionalProperties") is False
+          and [t["name"] for t in jobs.JOB_TOOLS] == ["job_submit", "job_get", "job_cancel", "job_list"]
+          and "detail" not in jobs.JOB_TOOLS[1]["inputSchema"]["properties"], (sorted(get_schema), sorted(wait_props)))
+
+    args = list(jobs.CLAUDE_ARGS)
+
+    def after(flag: str) -> Optional[str]:
+        return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
+
+    check("default worker argv (--print, tools Read/Edit/Write, claude-opus-5-5, xhigh, json, no fallback model; "
+          "sessions are kept for continue_from: no --no-session-persistence)",
+          "--print" in args and after("--tools") == "Read,Edit,Write" and after("--model") == "claude-opus-5-5"
+          and after("--effort") == "xhigh" and after("--output-format") == "json"
+          and "--strict-mcp-config" in args and "--no-session-persistence" not in args
+          and "--fallback-model" not in args and "--dangerously-skip-permissions" not in args, args)
+
+    sid = str(uuid.uuid4())
+    research = jobs.claude_argv("claude", "research", None, False)
+    chosen = jobs.claude_argv("claude", "edit", sid, False, "claude-sonnet-5-5", "low")
+    resumed = jobs.claude_argv("claude", "edit", sid, True)
+    check("claude_argv: research -> --tools Read, claude-fable-5-2 / high; given model / effort used; "
+          "new session -> --session-id <uuid>, continuation -> --resume <uuid>",
+          opt(research, "--tools") == "Read" and opt(research, "--model") == jobs.CLAUDE_RESEARCH_MODEL
+          == "claude-fable-5-2" and opt(research, "--effort") == jobs.CLAUDE_RESEARCH_EFFORT == "high"
+          and "--session-id" not in research and "--resume" not in research
+          and opt(chosen, "--tools") == "Read,Edit,Write" and opt(chosen, "--model") == "claude-sonnet-5-5"
+          and opt(chosen, "--effort") == "low" and chosen[-2:] == ["--session-id", sid] and "--resume" not in chosen
+          and resumed[-2:] == ["--resume", sid] and "--session-id" not in resumed
+          and opt(resumed, "--model") == jobs.CLAUDE_MODEL and opt(resumed, "--effort") == jobs.CLAUDE_EFFORT,
+          (research, chosen, resumed))
+
+    def failure(fn: Callable[[], Any]) -> Optional[str]:
+        try:
+            fn()
+        except jobs.JobFailure as exc:
+            return str(exc.args[0]) if exc.args else "?"
+        return None
+
+    refusals = [
+        failure(lambda: jobs.claude_argv("claude", "edit", None, False, "--tools", None)),
+        failure(lambda: jobs.claude_argv("claude", "edit", None, False, None, "ultra")),
+        failure(lambda: jobs.claude_argv("claude", "edit", "../x", True)),
+        failure(lambda: jobs.claude_argv("claude", "edit", "not-a-uuid", False)),
+        failure(lambda: jobs.claude_argv("claude", "review", None, False)),
+    ]
+    check("claude_argv refuses a bad model / effort / session id / mode before launch",
+          refusals == ["model_invalid", "effort_invalid", "resume_failed", "session_invalid", "mode_unavailable"],
+          refusals)
+
+    source = {
+        "PATH": r"C:\Windows\System32", "SystemRoot": r"C:\Windows", "USERPROFILE": r"C:\Users\selftest",
+        "APPDATA": r"C:\Users\selftest\AppData\Roaming",
+        "MCP_OAUTH_CLIENT_SECRET_SHA256": "0" * 64, "MCP_OPERATOR_PASSWORD_SCRYPT": "scrypt:x", "MCP_JOBS_ENABLED": "1",
+        "ANTHROPIC_API_KEY": "dummy", "OPENAI_API_KEY": "dummy", "GEMINI_API_KEY": "dummy", "GITHUB_TOKEN": "dummy",
+        "ANTHROPIC_MODEL": "other-model", "HTTPS_PROXY": "http://user:pass@proxy.invalid",
+    }
+    env = jobs.build_child_env(source)
+    check("child env is allowlist-only (PATH/SYSTEMROOT/USERPROFILE/APPDATA kept; MCP_*, API keys, tokens, "
+          "model override, proxy dropped)",
+          {"PATH", "SYSTEMROOT", "USERPROFILE", "APPDATA"} <= set(env)
+          and not any(k.startswith("MCP_") or "API_KEY" in k or "TOKEN" in k or k in ("ANTHROPIC_MODEL", "HTTPS_PROXY")
+                      for k in env)
+          and env.get("DISABLE_AUTOUPDATER") == "1", sorted(env))
+
+    sample = "line1\nA\x1b[2Jb\u202eC\rD\t\u65e5\u672c\u8a9e"
+    escaped = jobs.escape_for_terminal(sample)
+    check("approval display escapes control / bidi characters, keeps newlines and Japanese",
+          "\x1b" not in escaped and "\u202e" not in escaped and "\r" not in escaped and "\t" not in escaped
+          and "\\x1b" in escaped and "\\u202e" in escaped and "\u65e5\u672c\u8a9e" in escaped
+          and escaped.count("\n") == 1, escaped)
+
+
+@contextlib.contextmanager
+def patched_env(**values: Optional[str]) -> Iterator[None]:
+    """os.environ を一時的に書き換える (None は削除)。終了時に元へ戻す。"""
+    saved = {name: os.environ.get(name) for name in values}
+    try:
+        for name, value in values.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def check_cli_lookup(tmp: Path) -> None:
+    """ワーカー CLI の場所 (MCP_CLAUDE_PATH → 既定の場所 → PATH) と --version の確認
+    (版が違っても警告だけで続行し、--version 自体の失敗だけ起動しない)。実際の CLI は起動しない。"""
+    root = tmp / "cli-lookup"
+    exe = root / "bin" / "claude.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"stand-in for the CLI (never executed)\n")
+    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+
+    # --- _verify_cli: subprocess.run だけ差し替える (jobs.subprocess を一時的にスタブへ) ---
+    calls: List[List[str]] = []
+    outcome: Dict[str, Any] = {}
+
+    def fake_run(argv: Any, **kwargs: Any) -> Any:
+        calls.append([str(a) for a in argv])
+        if isinstance(outcome.get("error"), BaseException):
+            raise outcome["error"]
+        return subprocess.CompletedProcess(argv, outcome.get("code", 0), outcome.get("stdout", b""), b"")
+
+    stub = types.SimpleNamespace(run=fake_run, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+                                 TimeoutExpired=subprocess.TimeoutExpired)
+
+    def verify(stdout: bytes = b"", code: int = 0, error: Optional[BaseException] = None) -> Tuple[Any, str]:
+        outcome.clear()
+        outcome.update(stdout=stdout, code=code, error=error)
+        err = io.StringIO()
+        real = jobs.subprocess
+        jobs.subprocess = stub  # type: ignore[assignment]
+        try:
+            with contextlib.redirect_stderr(err):
+                try:
+                    result: Any = jobs._verify_cli(exe, {}, "Claude Code", "2.1.336")
+                except jobs.JobSetupError as exc:
+                    result = exc
+        finally:
+            jobs.subprocess = real  # type: ignore[assignment]
+        return result, err.getvalue()
+
+    same, same_log = verify(b"2.1.336 (Claude Code)\n")
+    check("_verify_cli: the tested version -> (sha256, version), no warning; runs '<exe> --version'",
+          same == (digest, "2.1.336") and "warning" not in same_log and calls[-1] == [str(exe), "--version"],
+          (same, same_log, calls[-1:]))
+    newer, newer_log = verify(b"2.2.0 (Claude Code)\n")
+    check("_verify_cli: a different version is NOT refused: warning on stderr (found + tested version), "
+          "startup continues with the detected version",
+          newer == (digest, "2.2.0") and "warning" in newer_log and "2.2.0" in newer_log and "2.1.336" in newer_log,
+          (newer, newer_log))
+    unknown, unknown_log = verify(b"dev build\n")
+    check("_verify_cli: an unreadable version string -> warning, continues (version 'unknown')",
+          unknown == (digest, "unknown") and "warning" in unknown_log, (unknown, unknown_log))
+    failed = [verify(b"2.1.336\n", code=1)[0], verify(error=OSError("cannot start"))[0],
+              verify(error=subprocess.TimeoutExpired([str(exe)], 60))[0]]
+    check("_verify_cli: --version itself failing (exit code != 0 / cannot start / timeout) -> JobSetupError",
+          all(isinstance(f, jobs.JobSetupError) and "--version failed" in str(f) for f in failed), failed)
+    missing = None
+    try:
+        jobs._verify_cli(root / "missing.exe", {}, "Claude Code", "2.1.336")
+    except jobs.JobSetupError as exc:
+        missing = str(exc)
+    check("_verify_cli: a missing executable is still refused (not found)",
+          missing is not None and "not found" in missing, missing)
+
+    # --- claude_executable(): MCP_CLAUDE_PATH → 既定の場所 (%APPDATA%\npm\...) → PATH 上の claude ---
+    appdata = root / "appdata"
+    default = appdata / "npm" / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+    default.parent.mkdir(parents=True)
+    default.write_bytes(b"default\n")
+    empty_appdata = root / "appdata-empty"
+    empty_appdata.mkdir()
+    path_exe = root / "path-exe"
+    path_exe.mkdir()
+    (path_exe / "claude.exe").write_bytes(b"on PATH\n")
+    path_cmd = root / "path-cmd"
+    path_cmd.mkdir()
+    (path_cmd / "claude.cmd").write_bytes(b"@echo off\r\n")
+    empty_path = root / "path-empty"
+    empty_path.mkdir()
+    custom = root / "custom" / "my-claude.exe"
+
+    def lookup(**env: Optional[str]) -> Any:
+        with patched_env(**env):
+            try:
+                return jobs.claude_executable()
+            except jobs.JobSetupError as exc:
+                return exc
+
+    explicit = lookup(MCP_CLAUDE_PATH=f'  "{custom}"  ', APPDATA=str(appdata), PATH=str(path_exe))
+    relative = lookup(MCP_CLAUDE_PATH=r"tools\claude.exe", APPDATA=str(appdata), PATH=str(path_exe))
+    check("MCP_CLAUDE_PATH wins over the default and PATH (quotes / spaces stripped); a relative path is refused",
+          explicit == custom and isinstance(relative, jobs.JobSetupError) and "MCP_CLAUDE_PATH" in str(relative),
+          (explicit, relative))
+    by_default = lookup(MCP_CLAUDE_PATH="", APPDATA=str(appdata), PATH=str(path_exe))
+    by_path = lookup(MCP_CLAUDE_PATH=None, APPDATA=str(empty_appdata), PATH=str(path_exe))
+    prefer_exe = lookup(MCP_CLAUDE_PATH=None, APPDATA=None, PATH=os.pathsep.join([str(path_cmd), str(path_exe)]))
+    cmd_only = lookup(MCP_CLAUDE_PATH=None, APPDATA=None, PATH=str(path_cmd))
+    check("without MCP_CLAUDE_PATH: the npm default if it exists, otherwise claude on PATH (claude.exe preferred "
+          "over an earlier npm claude.cmd shim; the shim is used when it is the only one)",
+          by_default == default and by_path == path_exe / "claude.exe" and prefer_exe == path_exe / "claude.exe"
+          and cmd_only == path_cmd / "claude.cmd", (by_default, by_path, prefer_exe, cmd_only))
+    nothing = lookup(MCP_CLAUDE_PATH=None, APPDATA=None, PATH=str(empty_path))
+    fallback = lookup(MCP_CLAUDE_PATH=None, APPDATA=str(empty_appdata), PATH=str(empty_path))
+    check("nothing found: JobSetupError naming MCP_CLAUDE_PATH (no APPDATA), or the missing default path "
+          "(reported as not found by _verify_cli)",
+          isinstance(nothing, jobs.JobSetupError) and "MCP_CLAUDE_PATH" in str(nothing)
+          and fallback == empty_appdata / "npm" / "node_modules" / "@anthropic-ai" / "claude-code" / "bin"
+          / "claude.exe", (nothing, fallback))
+    here = os.getcwd()
+    os.chdir(path_exe)  # カレントフォルダの claude.exe (shutil.which が相対パスで返すもの) は使わない
+    try:
+        in_cwd = lookup(MCP_CLAUDE_PATH=None, APPDATA=None, PATH=str(empty_path))
+    finally:
+        os.chdir(here)
+    check("a claude.exe in the current folder is not picked up (only absolute PATH entries are used)",
+          isinstance(in_cwd, jobs.JobSetupError), in_cwd)
+
+
+def check_validation(jm: jobs.JobManager) -> None:
+    bad_ids = ["../x", "..\\..\\x", "A" * 32, "0" * 31, "", "0" * 32 + "/x", "0" * 32 + "\\..\\x"]
+    check("job_get / job_cancel reject malformed job_id (path traversal etc.)",
+          all(invalid_params(lambda i=i, n=n: jm.call_tool(n, {"job_id": i}))
+              for i in bad_ids for n in ("job_get", "job_cancel")))
+    bad_args: List[Any] = [
+        {}, {"instruction": ""}, {"instruction": "   "}, {"instruction": "x" * 8001}, {"instruction": "a\x00b"},
+        {"instruction": "a\x1bb"}, {"instruction": 1}, {"instruction": "\ud800"},
+        {"instruction": "x", "cwd": "C:\\"}, {"instruction": "x", "model": "other"}, {"instruction": "x", "env": {}},
+        {"instruction": "x", "effort": "high"}, {"instruction": "x", "mode": "research"},
+        {"instruction": "x", "continue_from": "0" * 32}, {"instruction": "x", "engine": "claude"},
+        {"instruction": "x", "timeout_min": 5}, "not-an-object",
+    ]
+    check("job_submit rejects empty / too long / control chars / non-string / extra args (cwd, env; and model, "
+          "effort, mode, continue_from, engine, timeout_min outside the direct / GPT modes)",
+          all(invalid_params(lambda a=a: jm.call_tool("job_submit", a)) for a in bad_args))
+    check("dummy mode: job_get takes no detail, job_wait / action_list / action_run are unknown tools",
+          invalid_params(lambda: jm.call_tool("job_get", {"job_id": "0" * 32, "detail": "full"}))
+          and invalid_params(lambda: jm.call_tool("job_wait", {"job_ids": ["0" * 32]}))
+          and invalid_params(lambda: jm.call_tool("action_list", {}))
+          and invalid_params(lambda: jm.call_tool("action_run", {"name": "x"})))
+    check("unknown job_id -> not_found (isError)", tool(jm, "job_get", {"job_id": "0" * 32})[1])
+    job_id, is_error, _ = submit(jm, "E" + "x" * 7999)
+    check("8000-character instruction accepted", not is_error and len(job_id) == 32)
+    payload, is_error = tool(jm, "job_cancel", {"job_id": job_id}) if job_id else ({}, True)
+    check("job_cancel on the pending job -> cancelled", not is_error and payload.get("state") == "cancelled", payload)
+
+
+def check_public_integration(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    import public_server as ps
+    from public_setup import make_scrypt_hash
+
+    base = "https://bridge.selftest.invalid"
+    client_id = "selftest-client"
+    redirect = "https://oauth-redirect.googleusercontent.com/r/selftest-dummy-id"
+    env = {
+        ps.ENV_BASE_URL: base, ps.ENV_CLIENT_ID: client_id,
+        ps.ENV_CLIENT_SECRET_SHA256: hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest(),
+        ps.ENV_REDIRECT_URIS: redirect, ps.ENV_PASSWORD: make_scrypt_hash(secrets.token_urlsafe(16), n=2**14),
+    }
+    cfg_off, _ = ps.load_config(env)
+    cfg_zero, _ = ps.load_config({**env, ps.ENV_JOBS: "0"})
+    cfg_on, _ = ps.load_config({**env, ps.ENV_JOBS: "1"})
+    _, errs_bad = ps.load_config({**env, ps.ENV_JOBS: "yes"})
+    check("MCP_JOBS_ENABLED: unset / 0 -> disabled, 1 -> enabled, other -> config error",
+          cfg_off is not None and not cfg_off.jobs_enabled and cfg_zero is not None and not cfg_zero.jobs_enabled
+          and cfg_on is not None and cfg_on.jobs_enabled and any(e.startswith(ps.ENV_JOBS) for e in errs_bad))
+    if cfg_on is None:
+        return
+
+    _, payload = core.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, ps._mcp_methods(None))
+    names = [t["name"] for t in (payload or {}).get("result", {}).get("tools", [])]
+    check("public mode without jobs: tools/list == [read_sample] (unchanged)", names == ["read_sample"], names)
+
+    jm = jobs.JobManager(NeverLauncher(), root=tmp / "http-jobs", poll_interval=0.05)
+    jm.prepare()
+    managers.append(jm)  # 最後に shutdown してロックを解放する
+    app = ps.create_app(cfg_on, access_log=False, job_manager=jm)
+    rt = ps._rt()
+    token = secrets.token_urlsafe(32)
+    rt.store.put_token({"access_token": token, "expires_in": 3600}, client_id=client_id, user_id=ps.OPERATOR.id,
+                       scope=ps.SCOPE, resource=rt.resource)
+    c = app.test_client()
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "MCP-Protocol-Version": "2025-06-18"}
+
+    def rpc(method: str, params: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+        msg: Dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": method}
+        if params is not None:
+            msg["params"] = params
+        r = c.post("/mcp", base_url=base, json=msg, headers=headers)
+        return r.status_code, (r.get_json(silent=True) or {})
+
+    def call(name: str, arguments: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        _, data = rpc("tools/call", {"name": name, "arguments": arguments})
+        result = data.get("result") or {}
+        try:
+            body = json.loads(((result.get("content") or [{}])[0]).get("text") or "{}")
+        except ValueError:
+            body = {}
+        return data, body
+
+    status, data = rpc("tools/list")
+    names = [t.get("name") for t in data.get("result", {}).get("tools", [])]
+    check("public mode with jobs: tools/list == read_sample + job_submit / job_get / job_cancel / job_list",
+          status == 200 and names == ["read_sample", "job_submit", "job_get", "job_cancel", "job_list"], names)
+    status, data = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                      "clientInfo": {"name": "selftest", "version": "0"}})
+    instructions = data.get("result", {}).get("instructions", "")
+    server_name = (data.get("result", {}).get("serverInfo") or {}).get("name")
+    check("initialize instructions describe operator-approved edit jobs (serverInfo.name "
+          "gemini-local-agent-orchestrator)",
+          status == 200 and "approv" in instructions and "job_submit" in instructions
+          and server_name == "gemini-local-agent-orchestrator", (server_name, instructions))
+    data, _ = call("read_sample", {})
+    check("read_sample still works with jobs enabled",
+          "DUMMY SAMPLE FILE" in str(((data.get("result") or {}).get("content") or [{}])[0].get("text")))
+    r = c.get("/.well-known/oauth-protected-resource/mcp", base_url=base)
+    pr_md = r.get_json(silent=True) or {}
+    check("protected resource metadata mentions edit jobs (resource_name gemini-local-agent-orchestrator, "
+          "scope mcp:bridge)",
+          "edit jobs" in str(pr_md.get("resource_name"))
+          and str(pr_md.get("resource_name")).startswith("gemini-local-agent-orchestrator (")
+          and pr_md.get("scopes_supported") == ["mcp:bridge"], pr_md)
+    r = c.get("/oauth/authorize", base_url=base, query_string={
+        "response_type": "code", "client_id": client_id, "redirect_uri": redirect, "state": "s",
+        "code_challenge": "A" * 43, "code_challenge_method": "S256"})
+    check("login page explains edit jobs and the separate local approval",
+          r.status_code == 200 and "編集ジョブ".encode() in r.data and "承認".encode() in r.data, r.status_code)
+
+    data, body = call("job_submit", {"instruction": "EDIT via HTTP"})
+    job_id = str(body.get("job_id") or "")
+    check("job_submit over authenticated /mcp -> pending",
+          (data.get("result") or {}).get("isError") is False and body.get("state") == "pending", body)
+    decide(jm, job_id)
+    time.sleep(0.5)
+    _, body = call("job_get", {"job_id": job_id}) if job_id else ({}, {})
+    check("create_app does not start the runner (approved job stays pending, launcher unused)",
+          not jm.runner_started and body.get("state") == "pending" and not NeverLauncher.called, body.get("state"))
+    data, _ = call("job_submit", {"instruction": "x", "cwd": "C:\\"})
+    check("job_submit over /mcp rejects extra arguments", data.get("error", {}).get("code") == core.INVALID_PARAMS)
+    data, _ = call("job_get", {"job_id": "..\\..\\.private"})
+    check("job_get over /mcp rejects a path as job_id", data.get("error", {}).get("code") == core.INVALID_PARAMS)
+    _, body = call("job_cancel", {"job_id": job_id}) if job_id else ({}, {})
+    check("job_cancel over /mcp -> cancelled", body.get("state") == "cancelled", body)
+
+
+def run_scenarios(tmp: Path, launcher: jobs.SubprocessLauncher, managers: List[jobs.JobManager]) -> None:
+    def new_manager(name: str, start: bool = True, worker: Any = None, **kw: Any) -> jobs.JobManager:
+        jm = jobs.JobManager(worker or launcher, root=tmp / name, poll_interval=0.05, **kw)
+        jm.prepare()
+        managers.append(jm)  # 最後に shutdown してロックを解放する
+        if start:
+            jm.start()
+        return jm
+
+    check_validation(new_manager("validation", start=False))
+
+    # --- 正常系: 提出 → busy → 承認 → 成功 ------------------------------------------
+    seed_before = jobs.scan_tree(jobs.SEED_DIR)
+    m = new_manager("main")
+    instruction = "EDIT INFO \u65e5\u672c\u8a9e\u306e\u6307\u793a: sample.txt \u306b 1 \u884c\u8ffd\u52a0"
+    j1, is_error, _ = submit(m, instruction)
+    check("job_submit -> pending", not is_error and get(m, j1).get("state") == "pending")
+    _, busy_error, busy = submit(m, "EDIT second job")
+    check("second job_submit while one is pending (not approved) -> busy",
+          busy_error and busy.get("error") == "busy" and busy.get("active_job_id") == j1, busy)
+    time.sleep(0.5)
+    check("pending job does not start without approval",
+          get(m, j1).get("state") == "pending" and not has_report(m, j1))
+    decide(m, j1)
+    info = wait_for(m, j1, jobs.TERMINAL)
+    check("approved job -> succeeded", info.get("state") == "succeeded", (info.get("state"), info.get("reason")))
+    report = info.get("report") or {}
+    try:
+        result = json.loads(report.get("result") or "{}")
+    except ValueError:
+        result = {}
+    check("worker got the fixed preamble + exact instruction via stdin (UTF-8) and ran in the job's work folder",
+          result.get("instruction") == jobs.WORKER_PREAMBLE + instruction and result.get("cwd") == "work",
+          result.get("cwd"))
+    names = [str(n).upper() for n in result.get("env", [])]
+    check("worker env has no MCP_* / API keys (canaries in the gateway env were not inherited)",
+          bool(names) and "SYSTEMROOT" in names and not any(n.startswith("MCP_") or "API_KEY" in n for n in names),
+          names)
+    check("report comes from the CLI JSON (subtype, models_used)",
+          report.get("subtype") == "success" and report.get("models_used") == ["claude-opus-5-5"], report)
+    check("gateway diff shows the edit",
+          "+line added by fake worker" in str(info.get("diff"))
+          and {"path": "sample.txt", "status": "modified"} in (info.get("changes") or []), info.get("changes"))
+    check("seed project unchanged", jobs.scan_tree(jobs.SEED_DIR) == seed_before)
+
+    # --- 却下 / 承認待ちの取消 -----------------------------------------------------
+    j2, is_error, _ = submit(m, "EDIT this must not run")
+    check("next job_submit accepted after the previous job finished", not is_error)
+    decide(m, j2, "reject")
+    info = wait_for(m, j2, jobs.TERMINAL, 15)
+    check("rejected job -> rejected, worker never started",
+          info.get("state") == "rejected" and not has_report(m, j2), info.get("state"))
+
+    j3, _, _ = submit(m, "EDIT cancel me while pending")
+    payload, is_error = tool(m, "job_cancel", {"job_id": j3}) if j3 else ({}, True)
+    check("job_cancel on a pending job -> cancelled",
+          not is_error and payload.get("state") == "cancelled" and get(m, j3).get("state") == "cancelled")
+    decide(m, j3)
+    time.sleep(0.5)
+    check("approval recorded after cancel is ignored (no run)",
+          get(m, j3).get("state") == "cancelled" and not has_report(m, j3))
+    payload, is_error = tool(m, "job_cancel", {"job_id": j3}) if j3 else ({}, True)
+    check("job_cancel on a finished job reports its final state", not is_error and payload.get("state") == "cancelled")
+
+    # --- 実行中の取消 (子孫ごと終了) ---------------------------------------------------
+    j4, _, _ = submit(m, "SPAWN SLEEP")
+    decide(m, j4)
+    pid = wait_pid(m.root / j4 / "work" / "child.pid")
+    check("running worker started a grandchild process", pid is not None and not pid_exited(pid, 0), pid)
+    payload, is_error = tool(m, "job_cancel", {"job_id": j4}) if j4 else ({}, True)
+    check("job_cancel on a running job -> cancel_requested", not is_error and payload.get("cancel_requested") is True,
+          payload)
+    info = wait_for(m, j4, jobs.TERMINAL)
+    check("running job cancelled -> cancelled, whole process tree killed (Job Object)",
+          info.get("state") == "cancelled" and pid_exited(pid), (info.get("state"), info.get("reason")))
+
+    # --- 出力上限 -----------------------------------------------------------------
+    j5, _, _ = submit(m, "FLOOD")
+    decide(m, j5)
+    info = wait_for(m, j5, jobs.TERMINAL)
+    stdout_file = m.root / j5 / "report" / "stdout.txt"
+    stored = stdout_file.stat().st_size if stdout_file.is_file() else -1
+    check("output over 2 MB -> failed (output_limit), stored output capped",
+          info.get("state") == "failed" and info.get("reason") == "output_limit"
+          and 0 < stored <= jobs.OUTPUT_LIMIT_BYTES, (info.get("state"), info.get("reason"), stored))
+
+    # --- 承認と指示文の一致 -----------------------------------------------------------
+    j6, _, _ = submit(m, "EDIT approval hash mismatch")
+    decide(m, j6, sha="0" * 64)
+    info = wait_for(m, j6, jobs.TERMINAL, 15)
+    check("approval for a different instruction hash -> failed (approval_mismatch), not run",
+          info.get("state") == "failed" and info.get("reason") == "approval_mismatch" and not has_report(m, j6),
+          (info.get("state"), info.get("reason")))
+    j7, _, _ = submit(m, "EDIT original instruction")
+    if j7:
+        (m.root / j7 / "instruction.md").write_bytes(b"EDIT replaced after submission")
+    decide(m, j7)  # 承認は提出時のハッシュに結び付いている
+    info = wait_for(m, j7, jobs.TERMINAL, 15)
+    check("instruction.md changed after submission -> failed (instruction_mismatch), not run",
+          info.get("state") == "failed" and info.get("reason") == "instruction_mismatch" and not has_report(m, j7),
+          (info.get("state"), info.get("reason")))
+
+    # --- 事後チェック・CLI の失敗 -------------------------------------------------------
+    for text, reason, label in [
+        ("BASE", "base_modified", "worker modified the base copy"),
+        ("OUTSIDE", "files_written_outside_work", "worker wrote into the job folder outside work"),
+        ("LINK", "unsafe_work_tree", "hard link created in the work folder"),
+        ("FAIL", "cli_failed", "CLI exited with an error"),
+        ("WRONGMODEL", "model_mismatch", "CLI reported a different model"),
+    ]:
+        jid, _, _ = submit(m, text)
+        decide(m, jid)
+        info = wait_for(m, jid, jobs.TERMINAL)
+        check(f"{label} -> failed ({reason})",
+              info.get("state") == "failed" and info.get("reason") == reason, (info.get("state"), info.get("reason")))
+
+    # --- Job Object に入れられなければ実行しない ------------------------------------------
+    original = jobs.WinJobObject.assign_and_resume
+
+    def refuse(self: Any, pid: int) -> None:
+        raise OSError("simulated Job Object assignment failure")
+
+    jobs.WinJobObject.assign_and_resume = refuse  # type: ignore[method-assign]
+    try:
+        j8, _, _ = submit(m, "EDIT must not run without a Job Object")
+        decide(m, j8)
+        info = wait_for(m, j8, jobs.TERMINAL)
+    finally:
+        jobs.WinJobObject.assign_and_resume = original  # type: ignore[method-assign]
+    rec = jobs.read_json(m.root / j8 / "job.json") if j8 else None
+    unchanged = isinstance(rec, dict) and jobs.scan_tree(m.root / j8 / "work") == rec.get("base_manifest")
+    check("Job Object assignment failure -> failed (jobobject_assign_failed), worker never ran",
+          info.get("state") == "failed" and info.get("reason") == "jobobject_assign_failed" and unchanged,
+          (info.get("state"), info.get("reason")))
+
+    # --- 起動時チェックの実体ハッシュと起動直前の一致確認 -----------------------------------
+    changed = new_manager("cli-changed", worker=jobs.SubprocessLauncher(
+        launcher.argv, launcher.env, expected_sha256="0" * 64))
+    jc, _, _ = submit(changed, "EDIT must not run with a changed CLI")
+    decide(changed, jc)
+    info = wait_for(changed, jc, jobs.TERMINAL)
+    rec = jobs.read_json(changed.root / jc / "job.json") if jc else None
+    unchanged = isinstance(rec, dict) and jobs.scan_tree(changed.root / jc / "work") == rec.get("base_manifest")
+    check("worker executable differs from the startup check -> failed (cli_changed), not run",
+          info.get("state") == "failed" and info.get("reason") == "cli_changed" and unchanged,
+          (info.get("state"), info.get("reason")))
+    same = new_manager("cli-same", worker=jobs.SubprocessLauncher(
+        launcher.argv, launcher.env, expected_sha256=jobs._file_sha256(Path(launcher.argv[0]))))
+    js, _, _ = submit(same, "EDIT")
+    decide(same, js)
+    info = wait_for(same, js, jobs.TERMINAL)
+    check("worker executable unchanged -> runs normally", info.get("state") == "succeeded",
+          (info.get("state"), info.get("reason")))
+
+    # --- report / diff を保存できなければ成功にしない -------------------------------------------
+    for method, expected in (("_save_report", "report_unavailable"), ("_save_diff", "diff_unavailable")):
+        original_method = getattr(jobs.JobManager, method)
+
+        def broken(self: Any, *args: Any, **kwargs: Any) -> None:
+            raise OSError("simulated save failure")
+
+        setattr(jobs.JobManager, method, broken)
+        try:
+            jb, _, _ = submit(m, "EDIT")
+            decide(m, jb)
+            info = wait_for(m, jb, jobs.TERMINAL)
+        finally:
+            setattr(jobs.JobManager, method, original_method)
+        check(f"{method} failure -> failed ({expected}), not succeeded",
+              info.get("state") == "failed" and info.get("reason") == expected,
+              (info.get("state"), info.get("reason")))
+
+    # --- 起動直後の例外 (ログ出力の失敗) でも子を放置しない -----------------------------------
+    recording = RecordingLauncher(launcher)
+    lf = new_manager("log-failure", worker=recording)
+    original_log = jobs._log
+
+    def failing_log(message: str) -> None:
+        if message.endswith(" running"):
+            raise RuntimeError("simulated log failure")
+        original_log(message)
+
+    jobs._log = failing_log  # type: ignore[assignment]
+    try:
+        jl, _, _ = submit(lf, "SPAWN SLEEP")
+        decide(lf, jl)
+        info = wait_for(lf, jl, jobs.TERMINAL)
+    finally:
+        jobs._log = original_log  # type: ignore[assignment]
+    started = recording.started[-1] if recording.started else None
+    main_exited = started is not None and started._proc.poll() is not None
+    pid = wait_pid(lf.root / jl / "work" / "child.pid", timeout=2) if jl else None
+    check("exception right after launch -> failed (internal_error), worker tree not left running",
+          info.get("state") == "failed" and info.get("reason") == "internal_error" and main_exited
+          and (pid is None or pid_exited(pid)), (info.get("state"), info.get("reason"), main_exited))
+    jn, is_error, _ = submit(lf, "EDIT")
+    check("after the internal error the manager is not stuck busy", not is_error)
+    if jn:
+        tool(lf, "job_cancel", {"job_id": jn})
+
+    # --- CLI 出力の孤立サロゲート ----------------------------------------------------------
+    ju, _, _ = submit(m, "SURROGATE")
+    decide(m, ju)
+    info = wait_for(m, ju, jobs.TERMINAL)
+    raw = m.call_tool("job_get", {"job_id": ju}) if ju else {}
+    try:
+        json.dumps(raw, ensure_ascii=False).encode("utf-8")
+        encodable = True
+    except UnicodeEncodeError:
+        encodable = False
+    jn, is_error, _ = submit(m, "EDIT after surrogate")
+    check("lone surrogates in CLI output: job finishes, job_get output is UTF-8 safe, no busy jam",
+          info.get("state") == "succeeded" and encodable and not is_error, (info.get("state"), encodable, is_error))
+    if jn:
+        tool(m, "job_cancel", {"job_id": jn})
+
+    # --- 実行時間の上限 ---------------------------------------------------------------
+    t = new_manager("timeout", run_timeout=4)
+    jt, _, _ = submit(t, "SPAWN SLEEP")
+    decide(t, jt)
+    pid = wait_pid(t.root / jt / "work" / "child.pid")
+    info = wait_for(t, jt, jobs.TERMINAL)
+    check("run time limit -> failed (timeout), process tree killed",
+          info.get("state") == "failed" and info.get("reason") == "timeout" and pid_exited(pid),
+          (info.get("state"), info.get("reason"), pid))
+
+    # --- 承認期限切れ -----------------------------------------------------------------
+    e = new_manager("expire", approval_ttl=1)
+    je, _, _ = submit(e, "EDIT never approved")
+    info = wait_for(e, je, jobs.TERMINAL, 15)
+    check("no approval within the window -> expired",
+          info.get("state") == "expired" and info.get("reason") == "approval_timeout", info.get("state"))
+
+    # --- .jobs のプロセス間ロック (二重起動の拒否) ------------------------------------------
+    first = new_manager("lock", start=False)
+    jp, _, _ = submit(first, "EDIT pending in the first gateway")
+    second = jobs.JobManager(launcher, root=tmp / "lock", poll_interval=0.05)
+    try:
+        second.prepare()
+        refused = False
+        managers.append(second)
+    except jobs.JobSetupError:
+        refused = True
+    rec = jobs.read_json(tmp / "lock" / jp / "job.json") if jp else None
+    check("second gateway on the same .jobs is refused before recovery; the first one's pending job is unchanged",
+          refused and isinstance(rec, dict) and rec.get("state") == "pending" and rec.get("reason") is None,
+          (refused, (rec or {}).get("state") if isinstance(rec, dict) else None))
+    first.shutdown(timeout=30)  # 正常停止でロックを解放する
+    third = jobs.JobManager(launcher, root=tmp / "lock", poll_interval=0.05)
+    try:
+        third.prepare()
+        reopened = True
+        managers.append(third)
+    except jobs.JobSetupError:
+        reopened = False
+    check("shutdown releases the .jobs lock (the next gateway can start)", reopened)
+
+    # --- 再起動時の復元 (自動再開しない) ---------------------------------------------------
+    r1 = jobs.JobManager(launcher, root=tmp / "restart", poll_interval=0.05)
+    r1.prepare()
+    jr, _, _ = submit(r1, "EDIT before restart")
+    # ゲートウェイの強制終了を模擬: shutdown は呼ばず、OS がロックを解放した状態にする
+    r1._release_root_lock()
+    r2 = jobs.JobManager(launcher, root=tmp / "restart", poll_interval=0.05)
+    recovered = r2.prepare()
+    r2.start()
+    managers.append(r2)
+    info = get(r2, jr)
+    check("restart after a forced stop: unfinished job -> failed (gateway_restarted)",
+          recovered == 1 and info.get("state") == "failed" and info.get("reason") == "gateway_restarted",
+          (recovered, info.get("state"), info.get("reason")))
+    decide(r2, jr)
+    time.sleep(0.5)
+    check("restart: the old job is not resumed even if approved afterwards",
+          get(r2, jr).get("state") == "failed" and not has_report(r2, jr))
+    jn, is_error, _ = submit(r2, "EDIT after restart")
+    check("restart: new jobs are accepted (not busy)", not is_error)
+    # 正常停止 → 次の起動: 承認待ちは停止時に failed (gateway_shutdown) になり、復元対象は残らない
+    r2.shutdown(timeout=30)
+    r3 = jobs.JobManager(launcher, root=tmp / "restart", poll_interval=0.05)
+    recovered = r3.prepare()
+    managers.append(r3)
+    rec = jobs.read_json(tmp / "restart" / jn / "job.json") if jn else None
+    check("restart after a normal shutdown: pending job was closed as failed (gateway_shutdown), nothing resumed",
+          recovered == 0 and isinstance(rec, dict) and rec.get("state") == "failed"
+          and rec.get("reason") == "gateway_shutdown", (recovered, (rec or {}).get("reason") if rec else None))
+
+    # --- 保存上限 (上限に達したら最も古い終了済みジョブを自動削除して受け付ける) -----------------------
+    lim = new_manager("limit", start=False)
+    stored: List[str] = []
+    for i in range(jobs.MAX_STORED_JOBS):
+        jid, _, _ = submit(lim, f"EDIT stored job {i}")
+        if jid:
+            tool(lim, "job_cancel", {"job_id": jid})  # 終了済み (cancelled) にする
+            stored.append(jid)
+        if i == 0:
+            time.sleep(0.1)  # 最も古いジョブの作成時刻を他と確実に区別する
+    jn, is_error, payload = submit(lim, f"EDIT job number {jobs.MAX_STORED_JOBS + 1}")
+    remaining = jobs.list_job_ids(lim.root)
+    check(f"job #{jobs.MAX_STORED_JOBS + 1} at the storage limit ({jobs.MAX_STORED_JOBS}) -> accepted; the oldest "
+          "finished job is deleted automatically (no storage_full)",
+          len(stored) == jobs.MAX_STORED_JOBS and not is_error and get(lim, jn).get("state") == "pending"
+          and stored[0] not in remaining and all(j in remaining for j in stored[1:]) and jn in remaining
+          and len(remaining) == jobs.MAX_STORED_JOBS and payload.get("error") != "storage_full",
+          (len(stored), is_error, payload.get("error"), len(remaining), stored[:1]))
+    if jn:
+        tool(lim, "job_cancel", {"job_id": jn})
+    lim2 = new_manager("limit-unremovable", start=False, max_stored=2)
+    junk = [uuid.uuid4().hex for _ in range(2)]
+    for name in junk:
+        (lim2.root / name).mkdir()
+    jn, is_error, payload = submit(lim2, "EDIT over the limit")
+    check("storage limit with nothing finished to delete (folders without job.json) -> still accepted, those "
+          "folders are left alone", not is_error and all((lim2.root / n).is_dir() for n in junk), payload)
+    if jn:
+        tool(lim2, "job_cancel", {"job_id": jn})
+
+    # --- seed のリンク拒否 -------------------------------------------------------------
+    seed = tmp / "seed-hardlink"
+    seed.mkdir()
+    (seed / "a.txt").write_text("a\n", encoding="utf-8")
+    os.link(seed / "a.txt", seed / "b.txt")
+    s = new_manager("seed-hardlink-jobs", start=False, seed_dir=seed)
+    _, is_error, payload = submit(s, "EDIT")
+    check("seed containing a hard link -> refused, no job left behind",
+          is_error and payload.get("error") == "workspace_unavailable" and not jobs.list_job_ids(s.root), payload)
+
+    try:
+        import _winapi
+        create_junction = getattr(_winapi, "CreateJunction", None)
+    except ImportError:
+        create_junction = None
+    if create_junction is None:
+        print("[SKIP] junction checks (_winapi.CreateJunction is not available)")
+    else:
+        outside = tmp / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("outside\n", encoding="utf-8")
+        seed = tmp / "seed-junction"
+        seed.mkdir()
+        (seed / "a.txt").write_text("a\n", encoding="utf-8")
+        create_junction(str(outside), str(seed / "linked"))
+        s = new_manager("seed-junction-jobs", start=False, seed_dir=seed)
+        _, is_error, payload = submit(s, "EDIT")
+        check("seed containing a junction (reparse point) -> refused, no job left behind",
+              is_error and payload.get("error") == "workspace_unavailable" and not jobs.list_job_ids(s.root), payload)
+        tree = tmp / "junction-tree"
+        tree.mkdir()
+        create_junction(str(outside), str(tree / "j"))
+        try:
+            jobs.scan_tree(tree)
+            refused = False
+        except jobs.UnsafeTree:
+            refused = True
+        check("scan_tree refuses a junction inside a tree (does not follow it)", refused)
+
+    # --- KILL_ON_JOB_CLOSE (ゲートウェイの強制終了を模擬) ----------------------------------
+    work = tmp / "direct-work"
+    work.mkdir()
+    proc = launcher.start(work, b"SPAWN SLEEP")
+    pid = wait_pid(work / "child.pid")
+    alive = pid is not None and not pid_exited(pid, 0)
+    proc._job.close()  # ハンドルが閉じる = ゲートウェイ終了時と同じ
+    try:
+        proc._proc.wait(timeout=15)
+        main_exited = True
+    except subprocess.TimeoutExpired:
+        main_exited = False
+        proc._proc.kill()
+    check("closing the Job Object handle kills the worker and its descendants (KILL_ON_JOB_CLOSE)",
+          alive and main_exited and pid_exited(pid), (alive, main_exited, pid))
+    proc.finish()
+
+    # --- 通常停止 (shutdown) で実行中ジョブを止める --------------------------------------------
+    d = new_manager("shutdown")
+    jd, _, _ = submit(d, "SPAWN SLEEP")
+    decide(d, jd)
+    pid = wait_pid(d.root / jd / "work" / "child.pid")
+    d.shutdown(timeout=60)
+    rec = jobs.read_json(d.root / jd / "job.json") if jd else None
+    check("gateway shutdown stops a running job (failed gateway_shutdown) and kills its process tree",
+          isinstance(rec, dict) and rec.get("state") == "failed" and rec.get("reason") == "gateway_shutdown"
+          and pid_exited(pid), (rec or {}).get("reason") if isinstance(rec, dict) else None)
+
+
+def check_direct_features(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    """直接編集モードの新機能: model / effort・Claude の調査ジョブ・continue_from (resume / handoff)・並行実行・
+    job_list。ワーカーは本番の claude_argv() / codex_argv() の argv を受け取る偽 CLI (FAKE_SESSION_*)。"""
+    fake_claude = tmp / "fake_session_claude.py"
+    fake_claude.write_text(FAKE_SESSION_CLAUDE, encoding="utf-8")
+    fake_codex = tmp / "fake_session_codex.py"
+    fake_codex.write_text(FAKE_SESSION_CODEX, encoding="utf-8")
+    claude = session_launcher(fake_claude, jobs.claude_argv)
+    codex = session_launcher(fake_codex, jobs.codex_argv)
+    ws = tmp / "features-ws"
+    ws.mkdir()
+    notes = ws / "notes.txt"
+    notes.write_text("start\n", encoding="utf-8")
+    root = workspace.check_root(str(ws))
+
+    def new_manager(name: str, start: bool = True, gpt: bool = False) -> jobs.JobManager:
+        jm = jobs.JobManager(claude, root=tmp / name, poll_interval=0.05, workspace_root=root,
+                             gpt_launcher=codex if gpt else None, gpt_auto_start=gpt)
+        jm.prepare()
+        managers.append(jm)  # 最後に shutdown してロックを解放する
+        if start:
+            jm.start()
+        return jm
+
+    def send(jm: jobs.JobManager, **args: Any) -> Tuple[str, bool, Dict[str, Any]]:
+        payload, is_error = tool(jm, "job_submit", args)
+        return str(payload.get("job_id") or ""), is_error, payload
+
+    def listing(jm: jobs.JobManager, **args: Any) -> Dict[str, Any]:
+        return tool(jm, "job_list", args)[0]
+
+    def release(name: str) -> None:
+        """stdin に "WAIT:<name>" を含むワーカーを先へ進める。"""
+        (tmp / f"{name}.go").write_text("go", encoding="ascii")
+
+    def finished(jm: jobs.JobManager, job_id: str) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
+        info = wait_for(jm, job_id, jobs.TERMINAL)
+        call = worker_call(info)
+        return info, call, [str(a) for a in (call.get("argv") or [])]
+
+    # --- model / effort などの入力検査 (ランナーは起動しない) ----------------------------------
+    v = new_manager("features-validation", start=False)
+    bad: List[Dict[str, Any]] = [
+        {"model": ""}, {"model": "-x"}, {"model": "--tools"}, {"model": "a b"}, {"model": "a/b"},
+        {"model": "m" * 65}, {"model": "モデル"}, {"model": 5}, {"model": None},
+        {"effort": ""}, {"effort": "ultra"}, {"effort": "XHIGH"}, {"effort": "high "}, {"effort": 3},
+        {"mode": "review"}, {"mode": ""}, {"engine": "gpt"}, {"continue_from": "0" * 31},
+        {"continue_from": "..\\x"}, {"argv": ["x"]},
+    ]
+    check("direct mode job_submit: malformed model / effort / mode, engine 'gpt' without GPT, malformed "
+          "continue_from, extra args -> INVALID_PARAMS",
+          all(invalid_params(lambda a=a: v.call_tool("job_submit", {"instruction": "x", **a})) for a in bad))
+    bad_list: List[Any] = [{"state": "done"}, {"state": 1}, {"limit": 0}, {"limit": jobs.LIST_MAX_LIMIT + 1},
+                           {"limit": "5"}, {"limit": True}, {"limit": 1.5}, {"job_id": "0" * 32}]
+    check("job_list rejects a bad state / limit / extra args -> INVALID_PARAMS",
+          all(invalid_params(lambda a=a: v.call_tool("job_list", a)) for a in bad_list))
+    long_model = "m" + "x-._" * 15 + "abc"  # 64 文字
+    jv, is_error, payload = send(v, instruction="x", mode="research", model=long_model, effort="max")
+    check("64-character model and effort 'max' accepted; job_submit echoes engine / mode / model / effort",
+          not is_error and payload.get("engine") == "claude" and payload.get("mode") == "research"
+          and payload.get("model") == long_model and payload.get("effort") == "max", payload)
+    if jv:
+        tool(v, "job_cancel", {"job_id": jv})
+    _, is_error, payload = send(v, instruction="x", continue_from="0" * 32)
+    check("continue_from an unknown job -> not_found", is_error and payload.get("error") == "not_found", payload)
+
+    # --- Claude の調査ジョブ (Read のみ・既定 claude-fable-5-2 / high・差分なし) ---------------------
+    f = new_manager("features")
+    before = notes.read_bytes()
+    r1, is_error, payload = send(f, instruction="EDIT INVESTIGATE notes.txt", mode="research")
+    check("claude research job_submit (GPT disabled): engine claude, default model claude-fable-5-2 / effort high",
+          not is_error and payload.get("engine") == "claude" and payload.get("mode") == "research"
+          and payload.get("model") == "claude-fable-5-2" and payload.get("effort") == "high", payload)
+    info, call, argv = finished(f, r1)
+    r1_session = opt(argv, "--session-id")
+    check("claude research run: --tools Read only, --model claude-fable-5-2 --effort high, new --session-id, "
+          "research preamble + instruction on stdin",
+          info.get("state") == "succeeded" and opt(argv, "--tools") == "Read"
+          and opt(argv, "--model") == "claude-fable-5-2" and opt(argv, "--effort") == "high"
+          and jobs.valid_session_id(r1_session) is not None and "--resume" not in argv
+          and call.get("stdin") == jobs.CLAUDE_RESEARCH_PREAMBLE + "EDIT INVESTIGATE notes.txt",
+          (info.get("state"), info.get("reason"), argv))
+    check("research job_get: mode / model / effort shown, report only (no changes / diff / snapshot), workspace "
+          "unchanged, resumable",
+          info.get("mode") == "research" and info.get("model") == "claude-fable-5-2" and info.get("effort") == "high"
+          and "changes" not in info and "diff" not in info and isinstance(info.get("report"), dict)
+          and info.get("resumable") is True and notes.read_bytes() == before and bool(r1)
+          and not (f.root / r1 / "base").exists() and not (f.root / r1 / "diff").exists(), sorted(info))
+
+    # --- 編集ジョブの既定値・model / effort の指定 --------------------------------------------------
+    e1, is_error, payload = send(f, instruction="EDIT notes.txt")
+    info, call, argv = finished(f, e1)
+    check("claude edit (defaults): claude-opus-5-5 / xhigh, --tools Read,Edit,Write, new --session-id; diff shows "
+          "the edit",
+          not is_error and payload.get("mode") == "edit" and payload.get("model") == "claude-opus-5-5"
+          and payload.get("effort") == "xhigh" and info.get("state") == "succeeded"
+          and opt(argv, "--tools") == "Read,Edit,Write" and opt(argv, "--model") == "claude-opus-5-5"
+          and opt(argv, "--effort") == "xhigh" and jobs.valid_session_id(opt(argv, "--session-id")) is not None
+          and call.get("stdin") == jobs.DIRECT_PREAMBLE + "EDIT notes.txt"
+          and {"path": "notes.txt", "status": "modified"} in (info.get("changes") or [])
+          and "+edited by fake claude" in str(info.get("diff")), (info.get("state"), info.get("reason"), argv))
+    m1, is_error, payload = send(f, instruction="EDIT with a chosen model", model="claude-sonnet-5-5", effort="low")
+    info, call, argv = finished(f, m1)
+    m1_session = opt(argv, "--session-id")
+    check("model / effort given -> --model / --effort, shown by job_submit / job_get, reported model accepted",
+          not is_error and payload.get("model") == "claude-sonnet-5-5" and payload.get("effort") == "low"
+          and info.get("state") == "succeeded" and opt(argv, "--model") == "claude-sonnet-5-5"
+          and opt(argv, "--effort") == "low" and info.get("model") == "claude-sonnet-5-5"
+          and info.get("effort") == "low"
+          and (info.get("report") or {}).get("models_used") == ["claude-sonnet-5-5"],
+          (info.get("state"), info.get("reason"), argv))
+
+    # --- continue_from: 同じエンジンはセッションを再開 (resume) --------------------------------------
+    c1, is_error, payload = send(f, instruction="EDIT follow-up", continue_from=m1)
+    info, call, argv = finished(f, c1)
+    check("continue_from (same engine) -> resume: --resume <previous session>, no --session-id, no handoff; "
+          "mode / model / effort inherited",
+          not is_error and payload.get("continuation") == "resume" and payload.get("continued_from") == m1
+          and payload.get("mode") == "edit" and payload.get("model") == "claude-sonnet-5-5"
+          and payload.get("effort") == "low" and info.get("state") == "succeeded"
+          and m1_session is not None and opt(argv, "--resume") == m1_session and "--session-id" not in argv
+          and opt(argv, "--tools") == "Read,Edit,Write" and opt(argv, "--model") == "claude-sonnet-5-5"
+          and opt(argv, "--effort") == "low" and call.get("stdin") == jobs.DIRECT_PREAMBLE + "EDIT follow-up"
+          and info.get("continuation") == "resume" and info.get("continued_from") == m1
+          and info.get("resumable") is True and bool(c1) and not (f.root / c1 / "handoff.md").exists(),
+          (payload, info.get("state"), info.get("reason"), argv))
+    c2, is_error, payload = send(f, instruction="override", continue_from=m1, model="claude-opus-5-5", effort="max")
+    info, call, argv = finished(f, c2)
+    check("continue_from with model / effort given -> those override the inherited ones (same session resumed)",
+          not is_error and payload.get("model") == "claude-opus-5-5" and payload.get("effort") == "max"
+          and info.get("state") == "succeeded" and opt(argv, "--model") == "claude-opus-5-5"
+          and opt(argv, "--effort") == "max" and opt(argv, "--resume") == m1_session,
+          (payload, info.get("state"), info.get("reason"), argv))
+
+    # --- session_in_use / 未終了のジョブへの continue_from は予約実行 ---------------------------------
+    w1, is_error, _ = send(f, instruction="WAIT:sess consult again", continue_from=r1)
+    running = wait_for(f, w1, {"running"})
+    _, err_in_use, in_use = send(f, instruction="same session", continue_from=r1)
+    early, err_early, sched = send(f, instruction="scheduled follow-up", continue_from=w1)
+    check("continue_from a session another active job is using -> session_in_use (active_job_id)",
+          not is_error and running.get("state") == "running" and err_in_use
+          and in_use.get("error") == "session_in_use" and in_use.get("active_job_id") == w1, in_use)
+    waiting = get(f, early)
+    check("continue_from a job that has not finished -> scheduled (pending, scheduled_after; mode inherited; "
+          "continuation decided at release)",
+          not err_early and sched.get("state") == "pending" and sched.get("scheduled_after") == w1
+          and sched.get("continued_from") == w1 and sched.get("continuation") is None
+          and sched.get("mode") == "research" and "job_wait" in str(sched.get("message"))
+          and waiting.get("state") == "pending" and waiting.get("waiting_for") == w1
+          and waiting.get("scheduled_after") == w1, (sched, waiting))
+    time.sleep(0.5)
+    check("the scheduled job does not start while the job it waits for is running",
+          get(f, early).get("state") == "pending" and bool(early) and not (f.root / early / "report").exists())
+    release("sess")
+    info, call, argv = finished(f, w1)
+    check("resumed research job: mode / model / effort inherited (--tools Read, claude-fable-5-2 / high), "
+          "--resume <research session>",
+          info.get("state") == "succeeded" and info.get("mode") == "research" and opt(argv, "--tools") == "Read"
+          and opt(argv, "--model") == "claude-fable-5-2" and opt(argv, "--effort") == "high"
+          and opt(argv, "--resume") == r1_session, (info.get("state"), info.get("reason"), argv))
+    info, call, argv = finished(f, early)
+    check("after that job succeeded the scheduled job starts by itself: same engine -> resume of its session",
+          info.get("state") == "succeeded" and info.get("continuation") == "resume"
+          and info.get("continued_from") == w1 and info.get("scheduled_after") == w1 and "waiting_for" not in info
+          and opt(argv, "--resume") == r1_session and opt(argv, "--tools") == "Read"
+          and call.get("stdin") == jobs.CLAUDE_RESEARCH_PREAMBLE + "scheduled follow-up",
+          (info.get("state"), info.get("reason"), info.get("continuation"), argv))
+
+    # --- 再開できなかったら resume_failed (新しいセッションへ切り替えない)。その後の継続は handoff ----------
+    jf, _, _ = send(f, instruction="NOSESSION follow-up", continue_from=e1)
+    info, _, _ = finished(f, jf)
+    check("resume the CLI cannot do -> failed (resume_failed), no session recorded (not resumable)",
+          info.get("state") == "failed" and info.get("reason") == "resume_failed"
+          and info.get("resumable") is False, (info.get("state"), info.get("reason"), info.get("resumable")))
+    jh, is_error, payload = send(f, instruction="after the failed resume", continue_from=jf)
+    info, call, argv = finished(f, jh)
+    stdin = str(call.get("stdin") or "")
+    check("continue_from a job without a session (same engine) -> handoff in a new session",
+          not is_error and payload.get("continuation") == "handoff" and info.get("state") == "succeeded"
+          and "--resume" not in argv and jobs.valid_session_id(opt(argv, "--session-id")) is not None
+          and stdin.startswith(jobs.HANDOFF_PREAMBLE) and "NOSESSION follow-up" in stdin
+          and "failed (resume_failed)" in stdin
+          and stdin.endswith(jobs.DIRECT_PREAMBLE + "after the failed resume"),
+          (payload, info.get("state"), info.get("reason"), stdin[:200]))
+
+    # --- 並行実行: 編集 1 件 + 調査 2 件まで -------------------------------------------------------
+    ed, _, _ = send(f, instruction="EDIT WAIT:c1")
+    wait_for(f, ed, {"running"})
+    time.sleep(0.1)  # 作成時刻の順序を確実にする
+    ra, _, _ = send(f, instruction="WAIT:c2 first research", mode="research")
+    time.sleep(0.1)
+    rb, _, _ = send(f, instruction="WAIT:c3 second research", mode="research")
+    states = [wait_for(f, j, {"running"}).get("state") for j in (ra, rb)] + [get(f, ed).get("state")]
+    check("edit job + 2 research jobs run at the same time", bool(ed and ra and rb) and states == ["running"] * 3,
+          states)
+    _, busy_edit, pe = send(f, instruction="EDIT second edit")
+    active = {(j.get("job_id"), j.get("mode"), j.get("engine")) for j in pe.get("active_jobs") or []}
+    check("second edit job while one runs -> busy (active_job_id = the running edit; active_jobs lists all 3)",
+          busy_edit and pe.get("error") == "busy" and pe.get("active_job_id") == ed
+          and active == {(ed, "edit", "claude"), (ra, "research", "claude"), (rb, "research", "claude")}, pe)
+    _, busy_research, pr = send(f, instruction="third research", mode="research")
+    check("third research job while 2 run -> busy (limit 2; active_job_id = the oldest research job)",
+          busy_research and pr.get("error") == "busy" and pr.get("active_job_id") == ra, pr)
+    act = listing(f, state="active")
+    check("job_list state=active during the run: the 3 jobs newest first; slots edit 1/1, research 2/2, "
+          "action 0/1",
+          [j.get("job_id") for j in act.get("jobs") or []] == [rb, ra, ed] and act.get("total") == 3
+          and act.get("slots") == {"edit": "1/1", "research": "2/2", "action": "0/1"}, act)
+    payload, _ = tool(f, "job_cancel", {"job_id": ed}) if ed else ({}, True)
+    cancelled = wait_for(f, ed, jobs.TERMINAL)
+    check("cancelling the edit job stops only it; both research jobs keep running",
+          payload.get("cancel_requested") is True and cancelled.get("state") == "cancelled"
+          and get(f, ra).get("state") == "running" and get(f, rb).get("state") == "running",
+          (cancelled.get("state"), get(f, ra).get("state"), get(f, rb).get("state")))
+    e2, is_error, _ = send(f, instruction="EDIT after the cancel")
+    info = wait_for(f, e2, jobs.TERMINAL)
+    check("the edit slot is free again: a new edit job runs while the research jobs are still running",
+          not is_error and info.get("state") == "succeeded" and get(f, ra).get("state") == "running",
+          (is_error, info.get("state"), info.get("reason")))
+    release("c2")
+    release("c3")
+    results = [wait_for(f, j, jobs.TERMINAL).get("state") for j in (ra, rb)]
+    check("the research jobs then finish normally", results == ["succeeded", "succeeded"], results)
+
+    # --- job_list: 順序・limit・state="active"・slots ------------------------------------------
+    ls = new_manager("features-list")
+    texts = ["first list job", "second list job", "third list job " + "x" * 200]
+    done: List[str] = []
+    for text in texts:
+        jid, _, _ = send(ls, instruction=text, mode="research")
+        wait_for(ls, jid, jobs.TERMINAL)
+        done.append(jid)
+        time.sleep(0.1)  # 作成時刻の順序を確実にする
+    live, _, _ = send(ls, instruction="WAIT:ls still running", mode="research")
+    wait_for(ls, live, {"running"})
+    full = listing(ls)
+    items = {j.get("job_id"): j for j in full.get("jobs") or []}
+    check("job_list (defaults): newest first, total, slots (edit 0/1, research 1/2, action 0/1)",
+          [j.get("job_id") for j in full.get("jobs") or []] == [live, done[2], done[1], done[0]]
+          and full.get("total") == 4
+          and full.get("slots") == {"edit": "0/1", "research": "1/2", "action": "0/1"}, full)
+    first, third, running = items.get(done[0]) or {}, items.get(done[2]) or {}, items.get(live) or {}
+    check("job_list items: state / engine / mode / model / effort / target / resumable / instruction_head "
+          f"(first {jobs.INSTRUCTION_HEAD_CHARS} characters)",
+          first.get("state") == "succeeded" and first.get("engine") == "claude" and first.get("mode") == "research"
+          and first.get("model") == "claude-fable-5-2" and first.get("effort") == "high"
+          and first.get("target") == "workspace" and first.get("resumable") is True
+          and first.get("instruction_head") == texts[0]
+          and third.get("instruction_head") == texts[2][:jobs.INSTRUCTION_HEAD_CHARS]
+          and running.get("state") == "running" and running.get("resumable") is False, (first, running))
+    limited = listing(ls, limit=2)
+    check("job_list limit=2: the 2 newest jobs, total still 4",
+          [j.get("job_id") for j in limited.get("jobs") or []] == [live, done[2]] and limited.get("total") == 4,
+          limited)
+    only_active = listing(ls, state="active")
+    check("job_list state=active: only pending / running jobs",
+          [j.get("job_id") for j in only_active.get("jobs") or []] == [live] and only_active.get("total") == 1,
+          only_active)
+    release("ls")
+    wait_for(ls, live, jobs.TERMINAL)
+
+    # --- continue_from: 別エンジンは前ジョブの記録を引き継ぐ (handoff) ----------------------------------
+    g = new_manager("features-gpt", gpt=True)
+    p, _, _ = send(g, instruction="EDIT handoff source", engine="claude")
+    pinfo = wait_for(g, p, jobs.TERMINAL)
+    h, is_error, payload = send(g, instruction="continue on GPT", continue_from=p, engine="gpt")
+    info, call, argv = finished(g, h)
+    stdin = str(call.get("stdin") or "")
+    check("continue_from with another engine -> handoff; GPT defaults (gpt-6-luna / xhigh, not inherited), "
+          "mode inherited",
+          not is_error and payload.get("continuation") == "handoff" and payload.get("continued_from") == p
+          and payload.get("engine") == "gpt" and payload.get("mode") == "edit"
+          and payload.get("model") == "gpt-6-luna" and payload.get("effort") == "xhigh", payload)
+    check("handoff stdin: handoff preamble + previous instruction / report / changed files, then the direct "
+          "preamble + new instruction; a new Codex session (codex exec, not resume)",
+          pinfo.get("state") == "succeeded" and info.get("state") == "succeeded"
+          and stdin.startswith(jobs.HANDOFF_PREAMBLE) and "engine: claude, mode: edit" in stdin
+          and "前のジョブの指示]\nEDIT handoff source" in stdin
+          and "(報告なし)" not in stdin and "- modified: notes.txt" in stdin
+          and stdin.endswith(jobs.DIRECT_PREAMBLE + "continue on GPT")
+          and argv[:1] == ["exec"] and argv[1:2] != ["resume"] and opt(argv, "--model") == "gpt-6-luna"
+          and 'sandbox_mode="workspace-write"' in argv and bool(h) and (g.root / h / "handoff.md").is_file()
+          and info.get("continuation") == "handoff" and info.get("resumable") is True,
+          (info.get("state"), info.get("reason"), argv, stdin[:300]))
+
+
+def check_wait_and_schedule(tmp: Path, managers: List[jobs.JobManager]) -> None:
+    """直接編集モードの job_wait・job_get の detail (summary / full)・予約実行 (未終了のジョブへの continue_from)・
+    timeout_min・outputs/ (action の出力先) の差分除外。ワーカーは FAKE_SESSION_CLAUDE。"""
+    fake_claude = tmp / "fake_session_claude.py"
+    if not fake_claude.is_file():
+        fake_claude.write_text(FAKE_SESSION_CLAUDE, encoding="utf-8")
+    claude = session_launcher(fake_claude, jobs.claude_argv)
+    ws = tmp / "sched-ws"
+    ws.mkdir()
+    (ws / "notes.txt").write_text("start\n", encoding="utf-8")
+    root = workspace.check_root(str(ws))
+
+    def new_manager(name: str, **kw: Any) -> jobs.JobManager:
+        jm = jobs.JobManager(claude, root=tmp / name, poll_interval=0.05, workspace_root=root, **kw)
+        jm.prepare()
+        managers.append(jm)  # 最後に shutdown してロックを解放する
+        jm.start()
+        return jm
+
+    def send(jm: jobs.JobManager, **args: Any) -> Tuple[str, bool, Dict[str, Any]]:
+        payload, is_error = tool(jm, "job_submit", args)
+        return str(payload.get("job_id") or ""), is_error, payload
+
+    def release(name: str) -> None:
+        """stdin に "WAIT:<name>" を含むワーカーを先へ進める。"""
+        (tmp / f"{name}.go").write_text("go", encoding="ascii")
+
+    def wait_call(jm: jobs.JobManager, job_ids: List[str],
+                  timeout_sec: Optional[int] = None) -> Tuple[Dict[str, Any], bool, float]:
+        args: Dict[str, Any] = {"job_ids": job_ids}
+        if timeout_sec is not None:
+            args["timeout_sec"] = timeout_sec
+        started = time.monotonic()
+        payload, is_error = tool(jm, "job_wait", args)
+        return payload, is_error, time.monotonic() - started
+
+    def argv_of(info: Dict[str, Any]) -> List[str]:
+        return [str(a) for a in (worker_call(info).get("argv") or [])]
+
+    s = new_manager("sched")
+
+    # --- job_wait: 入力検査 -----------------------------------------------------------------
+    ids6 = [f"{i:032x}" for i in range(jobs.WAIT_MAX_IDS + 1)]
+    bad_wait: List[Any] = [
+        {}, {"job_ids": []}, {"job_ids": ids6}, {"job_ids": "0" * 32}, {"job_ids": ["..\\x"]}, {"job_ids": [1]},
+        {"job_ids": ["A" * 32]}, {"job_ids": ["0" * 32], "timeout_sec": jobs.WAIT_MAX_SEC + 1},
+        {"job_ids": ["0" * 32], "timeout_sec": -1}, {"job_ids": ["0" * 32], "timeout_sec": True},
+        {"job_ids": ["0" * 32], "timeout_sec": "5"}, {"job_ids": ["0" * 32], "timeout_sec": 1.5},
+        {"job_ids": ["0" * 32], "state": "all"}, "not-an-object",
+    ]
+    check(f"job_wait rejects an empty / over-{jobs.WAIT_MAX_IDS} / malformed job_ids, timeout_sec outside "
+          f"0-{jobs.WAIT_MAX_SEC} or not an integer, extra args -> INVALID_PARAMS",
+          all(invalid_params(lambda a=a: s.call_tool("job_wait", a)) for a in bad_wait))
+
+    # --- job_wait: 終了済み + not_found はすぐ返る ----------------------------------------------
+    d1, _, _ = send(s, instruction="EDIT first job")
+    wait_for(s, d1, jobs.TERMINAL)
+    payload, is_error, elapsed = wait_call(s, [d1, "0" * 32], 30)
+    items = payload.get("jobs") or []
+    check("job_wait on a finished job + an unknown job_id: returns at once with done=true, the finished job as a "
+          "summary (no diff) and not_found for the other",
+          not is_error and payload.get("done") is True and elapsed < 3 and len(items) == 2
+          and items[0].get("job_id") == d1 and items[0].get("state") == "succeeded" and "diff" not in items[0]
+          and items[0].get("diff_available") is True and items[1] == {"job_id": "0" * 32, "error": "not_found"},
+          (payload, round(elapsed, 2)))
+
+    # --- job_wait: timeout / timeout_sec=0 / 終了したらすぐ返る ------------------------------------------
+    lw, _, _ = send(s, instruction="WAIT:sw_long research", mode="research")
+    wait_for(s, lw, {"running"})
+    payload, is_error, elapsed = wait_call(s, [lw], 1)
+    items = payload.get("jobs") or []
+    check("job_wait timeout_sec=1 on a running job: returns after about 1 s, done=false, the job still running, "
+          "message says to call job_wait again",
+          not is_error and payload.get("done") is False and 0.9 <= elapsed < 5 and payload.get("waited_sec") in (1, 2)
+          and len(items) == 1 and items[0].get("state") == "running"
+          and "job_wait again" in str(payload.get("message")), (payload, round(elapsed, 2)))
+    payload, is_error, elapsed = wait_call(s, [lw], 0)
+    check("job_wait timeout_sec=0: returns the current state without waiting",
+          not is_error and payload.get("done") is False and payload.get("waited_sec") == 0 and elapsed < 1,
+          (payload, round(elapsed, 2)))
+    timer = threading.Timer(1.0, release, args=("sw_long",))
+    timer.start()
+    payload, is_error, elapsed = wait_call(s, [lw], 30)
+    timer.join()
+    items = payload.get("jobs") or []
+    check("job_wait returns as soon as the job finishes (about 1 s here, not the 30 s timeout_sec)",
+          not is_error and payload.get("done") is True and 0.5 <= elapsed < 20 and len(items) == 1
+          and items[0].get("state") == "succeeded" and "message" not in payload, (payload, round(elapsed, 2)))
+
+    # --- job_wait: 同時待機の上限 (MAX_WAITERS) -----------------------------------------------------
+    cw, _, _ = send(s, instruction="WAIT:sw_crowd research", mode="research")
+    wait_for(s, cw, {"running"})
+    results: List[Dict[str, Any]] = []
+
+    def waiter() -> None:
+        results.append(tool(s, "job_wait", {"job_ids": [cw], "timeout_sec": 30})[0])
+
+    threads = [threading.Thread(target=waiter, daemon=True) for _ in range(jobs.MAX_WAITERS)]
+    for thread in threads:
+        thread.start()
+    deadline = time.time() + 10
+    while s._waiters < jobs.MAX_WAITERS and time.time() < deadline:
+        time.sleep(0.02)
+    payload, is_error, elapsed = wait_call(s, [cw], 30)
+    check(f"job_wait while {jobs.MAX_WAITERS} calls are already waiting: returns at once (done=false, waited_sec 0, "
+          "message about the limit) with the current state",
+          not is_error and payload.get("done") is False and payload.get("waited_sec") == 0 and elapsed < 2
+          and "Too many" in str(payload.get("message"))
+          and ((payload.get("jobs") or [{}])[0]).get("state") == "running", (payload, round(elapsed, 2)))
+    release("sw_crowd")
+    for thread in threads:
+        thread.join(30)
+    check("the waiting job_wait calls all return done=true when the job finishes",
+          len(results) == jobs.MAX_WAITERS and all(r.get("done") is True for r in results), results)
+
+    # --- job_get: detail summary (既定) / full ------------------------------------------------
+    summary, _ = tool(s, "job_get", {"job_id": d1})
+    explicit, _ = tool(s, "job_get", {"job_id": d1, "detail": "summary"})
+    full, _ = tool(s, "job_get", {"job_id": d1, "detail": "full"})
+    check("job_get in direct mode defaults to detail 'summary': report, changes + changes_count, diff_available, "
+          "skipped_count, hint pointing to detail='full'; no diff / skipped list",
+          set(summary) == set(explicit) and summary.get("state") == "succeeded" and "diff" not in summary
+          and "skipped" not in summary and summary.get("diff_available") is True
+          and summary.get("changes_count") == 1
+          and summary.get("changes") == [{"path": "notes.txt", "status": "modified"}]
+          and summary.get("skipped_count") == 0 and "detail='full'" in str(summary.get("hint"))
+          and isinstance((summary.get("report") or {}).get("result"), str), sorted(summary))
+    check("job_get detail='full': whole report, changes, unified diff and the skipped list; no hint",
+          "+edited by fake claude" in str(full.get("diff")) and isinstance(full.get("skipped"), list)
+          and "diff_available" not in full and "changes_count" not in full and "hint" not in full
+          and full.get("changes") == summary.get("changes"), sorted(full))
+    check("job_get rejects a bad detail -> INVALID_PARAMS",
+          all(invalid_params(lambda d=d: s.call_tool("job_get", {"job_id": d1, "detail": d}))
+              for d in ("brief", "FULL", "", 1, None, True)))
+    lr, _, _ = send(s, instruction="LONG " + "y" * 6000, mode="research")
+    wait_for(s, lr, jobs.TERMINAL)
+    brief, _ = tool(s, "job_get", {"job_id": lr})
+    whole, _ = tool(s, "job_get", {"job_id": lr, "detail": "full"})
+    brief_report, whole_report = brief.get("report") or {}, whole.get("report") or {}
+    check(f"a long report: summary cuts it to {jobs.SUMMARY_RESULT_CHARS} characters (result_truncated, hint); "
+          "full returns all of it",
+          brief.get("state") == "succeeded" and brief_report.get("result_truncated") is True
+          and len(str(brief_report.get("result"))) == jobs.SUMMARY_RESULT_CHARS
+          and "detail='full'" in str(brief.get("hint")) and whole_report.get("result_truncated") is False
+          and len(str(whole_report.get("result"))) > 6000 and "hint" not in whole,
+          (brief_report.get("result_truncated"), len(str(whole_report.get("result")))))
+
+    # --- 予約実行: 親が成功したら開始 ------------------------------------------------------------
+    p1, _, _ = send(s, instruction="EDIT WAIT:sp1 parent edit")
+    wait_for(s, p1, {"running"})
+    c1, err1, pay1 = send(s, instruction="EDIT child of p1", continue_from=p1)
+    _, busy_err, busy = send(s, instruction="EDIT regular job while p1 runs")
+    active = tool(s, "job_list", {"state": "active"})[0]
+    item = next((j for j in active.get("jobs") or [] if j.get("job_id") == c1), {})
+    check("continue_from a running edit job -> scheduled although the edit slot is taken (a regular edit job is "
+          "busy); job_list shows waiting_for, and the slots do not count the scheduled job",
+          not err1 and pay1.get("state") == "pending" and pay1.get("scheduled_after") == p1
+          and busy_err and busy.get("error") == "busy" and item.get("state") == "pending"
+          and item.get("waiting_for") == p1 and item.get("scheduled_after") == p1
+          and active.get("slots") == {"edit": "1/1", "research": "0/2", "action": "0/1"},
+          (pay1, busy.get("error"), active))
+    release("sp1")
+    pinfo = wait_for(s, p1, jobs.TERMINAL)
+    cinfo = wait_for(s, c1, jobs.TERMINAL)
+    p_session = opt(argv_of(pinfo), "--session-id")
+    check("the parent succeeded -> the scheduled job started by itself and resumed the parent's session",
+          pinfo.get("state") == "succeeded" and cinfo.get("state") == "succeeded"
+          and cinfo.get("continuation") == "resume" and cinfo.get("continued_from") == p1
+          and p_session is not None and opt(argv_of(cinfo), "--resume") == p_session,
+          (pinfo.get("state"), cinfo.get("state"), cinfo.get("reason"), cinfo.get("continuation")))
+
+    # --- 予約実行: 親が取り消されたら parent_failed --------------------------------------------------
+    p2, _, _ = send(s, instruction="EDIT WAIT:sp2 parent to cancel")
+    wait_for(s, p2, {"running"})
+    c2, err2, _ = send(s, instruction="EDIT child of p2", continue_from=p2)
+    tool(s, "job_cancel", {"job_id": p2})
+    p2info = wait_for(s, p2, jobs.TERMINAL)
+    c2info = wait_for(s, c2, jobs.TERMINAL)
+    check("the parent was cancelled -> the scheduled job fails with parent_failed (parent_state cancelled) "
+          "without running",
+          not err2 and p2info.get("state") == "cancelled" and c2info.get("state") == "failed"
+          and c2info.get("reason") == "parent_failed" and c2info.get("parent_state") == "cancelled"
+          and bool(c2) and not (s.root / c2 / "report").exists(),
+          (p2info.get("state"), c2info.get("state"), c2info.get("reason"), c2info.get("parent_state")))
+
+    # --- 予約実行: 上限と予約中の取消 -------------------------------------------------------------
+    p3, _, _ = send(s, instruction="WAIT:sp3 research parent", mode="research")
+    wait_for(s, p3, {"running"})
+    queued: List[str] = []
+    for i in range(jobs.MAX_SCHEDULED_JOBS):
+        jid, err, _ = send(s, instruction=f"scheduled job {i}", continue_from=p3)
+        if not err and jid:
+            queued.append(jid)
+    _, over_err, over = send(s, instruction="one scheduled job too many", continue_from=p3)
+    check(f"at most {jobs.MAX_SCHEDULED_JOBS} scheduled jobs at a time; the next one -> busy (scheduled limit)",
+          len(queued) == jobs.MAX_SCHEDULED_JOBS and over_err and over.get("error") == "busy"
+          and "scheduled" in str(over.get("message")), (len(queued), over))
+    cancels = [tool(s, "job_cancel", {"job_id": j})[0].get("state") for j in queued]
+    release("sp3")
+    p3info = wait_for(s, p3, jobs.TERMINAL)
+    time.sleep(0.5)
+    states = [get(s, j).get("state") for j in queued]
+    check("job_cancel on scheduled jobs -> cancelled at once; they stay cancelled after the parent succeeds and "
+          "never run",
+          cancels == ["cancelled"] * len(queued) and states == ["cancelled"] * len(queued) and bool(queued)
+          and p3info.get("state") == "succeeded" and not any((s.root / j / "report").exists() for j in queued),
+          (cancels, states, p3info.get("state")))
+
+    # --- timeout_min -------------------------------------------------------------------------
+    check(f"timeout_min must be an integer 1-{jobs.TIMEOUT_MIN_MAX} (0, 61, -1, '5', 1.5, true, null -> "
+          "INVALID_PARAMS)",
+          all(invalid_params(lambda t=t: s.call_tool("job_submit", {"instruction": "x", "timeout_min": t}))
+              for t in (0, jobs.TIMEOUT_MIN_MAX + 1, -1, "5", 1.5, True, None)))
+    t = new_manager("sched-timeout", run_timeout=2)
+    ta, _, pa = send(t, instruction="WAIT:never_ta default limit", mode="research")
+    tb, _, pb = send(t, instruction="WAIT:never_tb longer limit", mode="research", timeout_min=1)
+    tc, errc, _ = send(t, instruction="after the job that times out", continue_from=ta)
+    ainfo = wait_for(t, ta, jobs.TERMINAL, 30)
+    time.sleep(1.5)  # tb はマネージャ既定の 2 秒を確実に超えている
+    binfo = get(t, tb)
+    cinfo = wait_for(t, tc, jobs.TERMINAL, 15)
+    check("without timeout_min the manager's limit applies (2 s here) -> failed (timeout); job_get timeout_sec 2",
+          ainfo.get("state") == "failed" and ainfo.get("reason") == "timeout" and ainfo.get("timeout_sec") == 2
+          and "timeout_min" not in pa, (ainfo.get("state"), ainfo.get("reason"), ainfo.get("timeout_sec")))
+    check("timeout_min=1 replaces that limit: still running after 2 s; job_submit echoes timeout_min, job_get "
+          "shows timeout_sec 60",
+          pb.get("timeout_min") == 1 and binfo.get("state") == "running" and binfo.get("timeout_sec") == 60,
+          (pb.get("timeout_min"), binfo.get("state"), binfo.get("timeout_sec")))
+    check("a job scheduled after a job that timed out -> parent_failed (parent_state failed, parent_reason timeout)",
+          not errc and cinfo.get("state") == "failed" and cinfo.get("reason") == "parent_failed"
+          and cinfo.get("parent_state") == "failed" and cinfo.get("parent_reason") == "timeout",
+          (cinfo.get("state"), cinfo.get("reason"), cinfo.get("parent_state"), cinfo.get("parent_reason")))
+    if tb:
+        tool(t, "job_cancel", {"job_id": tb})
+        wait_for(t, tb, jobs.TERMINAL)
+
+    # --- outputs/ (action の出力先) は編集ジョブのスナップショット・差分に入らない ------------------------------
+    out_dir = ws / jobs.OUTPUTS_DIR / "tool"
+    out_dir.mkdir(parents=True)
+    (out_dir / "old.txt").write_text("old output\n", encoding="utf-8")
+    oe, _, _ = send(s, instruction="EDIT WAIT:sout while an action writes outputs")
+    deadline = time.time() + 30
+    while oe and time.time() < deadline:  # スナップショットを取り終えてから outputs/ を変える
+        rec = jobs.read_json(s.root / oe / "job.json")
+        if isinstance(rec, dict) and rec.get("base_manifest") is not None:
+            break
+        time.sleep(0.05)
+    (out_dir / "old.txt").write_text("changed by an action\n", encoding="utf-8")
+    (out_dir / "new.bin").write_bytes(b"\x00\x01action output")
+    release("sout")
+    info = wait_for(s, oe, jobs.TERMINAL)
+    rec = jobs.read_json(s.root / oe / "job.json") if oe else None
+    check("outputs/ is left out of edit jobs: not in the snapshot, changes, diff or skipped list, even when files "
+          "there change during the run (only notes.txt is reported)",
+          info.get("state") == "succeeded"
+          and info.get("changes") == [{"path": "notes.txt", "status": "modified"}]
+          and "outputs" not in str(info.get("diff")) and "outputs" not in json.dumps(info.get("skipped"))
+          and isinstance(rec, dict) and "outputs" not in json.dumps(rec.get("base_manifest"))
+          and not (s.root / oe / "base" / jobs.OUTPUTS_DIR).exists(),
+          (info.get("state"), info.get("reason"), info.get("changes"), info.get("skipped")))
+
+
+def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+    if sys.platform != "win32":
+        print("jobs_selftest.py requires Windows (Job Objects).")
+        return 1
+    tmp = Path(tempfile.mkdtemp(prefix="jobs-selftest-"))
+    saved_env = {name: os.environ.get(name) for name in CANARY_ENV}
+    managers: List[jobs.JobManager] = []
+    log = io.StringIO()
+    try:
+        os.environ.update(CANARY_ENV)
+        fake = tmp / "fake_cli.py"
+        fake.write_text(FAKE_CLI, encoding="utf-8")
+        launcher = jobs.SubprocessLauncher([sys.executable, "-I", str(fake)], jobs.build_child_env(os.environ))
+        with contextlib.redirect_stderr(log):
+            try:
+                check_static()
+                check_cli_lookup(tmp)
+                check_public_integration(tmp, managers)
+                run_scenarios(tmp, launcher, managers)
+                check_direct_features(tmp, managers)
+                check_wait_and_schedule(tmp, managers)
+            finally:
+                for jm in managers:
+                    with contextlib.suppress(Exception):
+                        jm.shutdown(timeout=60)
+    finally:
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    passed = sum(_results)
+    print(f"\n{passed}/{len(_results)} passed")
+    if not all(_results):
+        print("\n--- jobs log (stderr, last part) ---")
+        print(log.getvalue()[-6000:])
+    return 0 if all(_results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,7 @@
+# Dependencies for the public (auth-required) mode only.
+# The local-only mode (server.py) needs nothing beyond the Python standard library.
+# Keep this file ASCII-only: pip on Windows may decode it with the locale code page (cp932).
+# Authlib >= 1.9 is required for create_authorization_response(grant=...). Tested with 1.9.11.
+Authlib>=1.9,<2
+Flask>=3.0,<4
+waitress>=3.0,<4

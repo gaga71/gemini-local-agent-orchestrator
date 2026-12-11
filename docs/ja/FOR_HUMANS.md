@@ -1,0 +1,231 @@
+# FOR_HUMANS.md — 導入・運用ガイド
+
+[English](../../FOR_HUMANS.md)
+
+このガイドは PC の持ち主（運用者）向けです。ローカルの AI エージェントにセットアップを任せたい場合は
+[FOR_AI.md](FOR_AI.md) を渡してください。パスワード・秘密情報・ブラウザ操作が必要な場面では、エージェントが手を止めて
+あなたに依頼します。直接編集モードを有効にする前に、[SECURITY.md](SECURITY.md) に一度目を通してください。
+
+## 1. 全体の流れ
+
+```text
+あなた（Web版 Gemini、Gemini 4 Neon 推奨）
+  │  OAuth 2.0 で一度だけサインイン（運用者パスワード）→ リフレッシュトークンは 30 日有効、使うたびに延長
+  ▼
+Tailscale Funnel  https://<host>.<tailnet>.ts.net
+  ▼
+public_server.py  127.0.0.1:8766（OAuth サーバー + MCP エンドポイント /mcp）
+  ▼
+ジョブ: Claude Code / Codex CLI / 登録済みアクション  →  作業フォルダ 1 つ（例：C:\workspace）
+```
+
+セットアップで行うのは 5 つです：Python の仮想環境、Funnel の URL、暗号化された設定（パスワード＋クライアント
+シークレット）、作業フォルダを指定したサーバーの起動、Gemini への連携登録。その後の日常利用は、Gemini に話しかける
+だけです。
+
+## 2. 前提条件
+
+- Windows 10 / 11、PowerShell 5.1 または 7
+- Python 3.11 以上
+- [Tailscale](https://tailscale.com/)（ログイン済み、tailnet で Funnel が許可されていること）
+- Claude Code CLI（インストール済みでログイン済み。一度 `claude` を対話的に起動しておく）
+- 任意：Codex CLI（インストール済みでログイン済み。`engine="gpt"` を使う場合）
+- カスタム MCP 連携を追加できる Gemini アカウント
+- 既存の作業フォルダ（例：`C:\workspace`。ローカルドライブ上、ドライブのルート以外、このリポジトリの外）
+
+## 3. 手動セットアップ
+
+### 3.1 クローンと仮想環境の作成
+
+```powershell
+git clone <repository-url> gemini-local-agent-orchestrator
+cd gemini-local-agent-orchestrator
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt
+```
+
+### 3.2 Tailscale Funnel でポート 8766 を公開
+
+```powershell
+tailscale funnel --bg 8766
+tailscale funnel status
+```
+
+表示された URL `https://<host>.<tailnet>.ts.net` を控えます。
+
+### 3.3 暗号化された設定の作成（対話入力）
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"
+```
+
+- **運用者パスワード**（10 文字以上）を決めます。保存されるのは scrypt ハッシュだけです。
+- **Client ID**（既定は `gemini-local-agent-orchestrator`）と **Client Secret**（一度だけ表示）をパスワード
+  マネージャーに保存します。控え忘れた場合は `setup-public.ps1 -RotateClientSecret` で再発行できます。
+- 設定はすべて `.private\public-config.dpapi` に、Windows DPAPI であなたの Windows ユーザー専用に暗号化して保存され
+  ます。
+
+### 3.4 構成チェックとサーバーの起動
+
+```powershell
+# チェックのみ（秘密情報は表示されません）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -CheckConfig
+
+# 起動：Claude Code のみ
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace"
+
+# 起動：Claude Code + Codex（Codex のジョブも承認なしで開始）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+```
+
+`-EnableGpt` を付けて `-GptAutoStart` を付けない場合、Codex のジョブは最大 30 分間、ローカルでの承認を待ちます。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 job_admin.py list
+.\.venv\Scripts\python.exe -X utf8 job_admin.py show <job_id>
+.\.venv\Scripts\python.exe -X utf8 job_admin.py approve <job_id>   # 却下する場合: reject <job_id>
+```
+
+### 3.5 Gemini へのカスタム連携の登録
+
+1. <https://gemini.google.com/customize/connectors> を開き、カスタム MCP 連携を追加します。
+   - **MCP サーバー URL:** `https://<host>.<tailnet>.ts.net/mcp`
+   - **Client ID / Client Secret:** 手順 3.3 で控えた値
+2. 接続します。初回はこのサーバーのエラー画面で終わり、要求された `redirect_uri`
+   （例：`https://oauth-redirect.googleusercontent.com/r/<id>`）が表示されます。これを登録します。
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-public.ps1 -SetRedirect "https://oauth-redirect.googleusercontent.com/r/<id>"
+   ```
+3. サーバーを再起動して再度接続し、同意画面で運用者パスワードを入力します。
+
+以後、リフレッシュトークン（30 日有効、Gemini が更新するたびに延長）は SHA-256 ハッシュとして
+`.private\refresh-tokens.json` に保存されるため、サーバーや PC を再起動しても再サインインは不要です。
+
+## 4. Gemini からの使い方（Gemini 4 Neon）
+
+Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にします。普通の言葉で依頼すれば、Gemini がツールを
+呼び出します。例：
+
+| 依頼の例 | Gemini が通常行うこと |
+| --- | --- |
+| 「作業フォルダの一覧を出して、README.md を読んで」 | `workspace_list`、`workspace_read` |
+| 「何も変更せずに、`src/` の設計を Claude にレビューさせて」 | `job_submit(mode="research")` |
+| 「`app.py` に入力チェックを追加するよう Claude に頼んで、diff を見せて」 | `job_submit(mode="edit")`、`job_wait`、`job_get(detail="full")` |
+| 「並行して、リトライ処理の最新のベストプラクティスを GPT に出典付きで調べさせて」 | `job_submit(engine="gpt", mode="research")` |
+| 「さっきのジョブの続きで、テストも追加して」 | `job_submit(continue_from=<job_id>)`（同じセッションを再開） |
+| 「その編集が終わったらテストを実行して」 | `action_run(name="run_tests", after=<job_id>)` |
+| 「この名前変更は軽いモデル・low effort でいいよ」 | `job_submit(model=..., effort="low")` |
+| 「この大きなリファクタリングには 45 分あげて」 | `job_submit(timeout_min=45)` |
+| 「今何が動いてる？調査ジョブは取り消して」 | `job_list(state="active")`、`job_cancel` |
+
+ヒント：
+
+- ポーリングではなく **`job_wait` で待つ**よう Gemini に頼むと効率的です。指定したジョブがすべて終わればすぐ返ります
+  （1 回あたり最大 45 秒）。
+- `job_get` は Gemini のコンテキストを節約するため、既定では**要約**を返します。必要なときは「diff 全文を見せて」と
+  頼んでください。
+- 編集は作業フォルダへ直接書き込まれ、失敗や取り消しの場合も**元に戻されません**。取り消せるようにしたい場合は、
+  作業フォルダを git で管理してください。
+
+## 5. 自分のツールを登録する（`action_admin.py`）
+
+アクションとは、一度登録しておけば Gemini が `action_run` で実行できるコマンドや `127.0.0.1` の HTTP API です。
+`actions.json` は実行のたびに読み直されるため、**再起動は不要**です。PowerShell では、プレースホルダを必ず単引用符で
+囲んでください（`'{input}'`）。囲まないと波かっこが消えてしまいます。
+
+プレースホルダ：`{input}`（入力ファイルの絶対パス）、`{text}`、`{output}`（ブリッジが決める出力先の絶対パス）、
+`{workspace}`（作業フォルダの絶対パス）。
+
+```powershell
+# run_tests: 作業フォルダで pytest を実行（入力なし）
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli run_tests `
+  --desc "Run the project's test suite in the workspace" `
+  --cwd '{workspace}' --input none --timeout 900 `
+  -- "C:\path\to\python.exe" -m pytest -q
+
+# convert_file: 作業フォルダ内のファイルをローカルツールで変換し、.html を出力
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli convert_file `
+  --desc "Convert a Markdown file in the workspace to HTML" `
+  --cwd "C:\path\to\mytool" --ext .html `
+  -- "C:\path\to\mytool\.venv\Scripts\python.exe" convert.py --in '{input}' --out '{output}'
+
+# local_api: テキストをローカル HTTP API に POST し、応答を JSON ファイルとして保存
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-http local_api `
+  --desc "Generate a result from text with the local API" `
+  --url "http://127.0.0.1:8000/api/generate" `
+  --field prompt='{text}' --field max_items=20 --response file --ext .json
+
+# 試運転・確認・削除
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test run_tests --workspace "C:\workspace"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test convert_file --input-file "C:\workspace\README.md"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test local_api --text "hello"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py list
+.\.venv\Scripts\python.exe -X utf8 action_admin.py show convert_file
+.\.venv\Scripts\python.exe -X utf8 action_admin.py remove convert_file
+```
+
+`--desc` の説明文は Gemini に表示されます（日本語でも構いません）。出力は
+`<workspace>\outputs\<action_name>\<job_id><ext>` に保存され、`outputs\` は編集ジョブのスナップショットと diff から
+除外されます。ファイル形式は [actions.example.json](../../actions.example.json)、全フィールドの仕様は
+[ARCHITECTURE.md](ARCHITECTURE.md#6-actionsjson) を参照してください。Gemini に見えるのはアクション名・説明・受け付ける
+入力だけで、コマンドラインは見えません。
+
+## 6. 自動起動とログ
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninstall
+```
+
+- `-Install` は、タスクスケジューラにタスク `gemini-local-agent-orchestrator` を登録します。ログオン時（30 秒遅延）に、
+  ログオン中のみ、`-EnableGpt -GptAutoStart` と `-LogFile logs\public-server.log` 付きで起動し、失敗時は最大 3 回まで
+  再起動します。作業フォルダを変更するには `-Install` を再実行します。すぐに開始するには
+  `Start-ScheduledTask -TaskName gemini-local-agent-orchestrator` を実行します。
+- `-Status` は、タスクの状態、ポート 8766 で待ち受けているプロセス、ログの末尾 20 行を表示します。
+- ログ：`logs\public-server.log`（起動時に 5 MB を超えていれば `.1` へ退避）。記録されるのはメソッド・パス・
+  ステータス・固定の理由タグだけで、トークン・クエリ文字列・リクエスト本文は記録されません。リアルタイムで見るには
+  `Get-Content .\logs\public-server.log -Tail 50 -Wait` を使います。
+- ジョブの記録は `.jobs\<job_id>\` にあります（直近 50 件を保持）。
+
+## 7. トラブルシューティング
+
+| 症状 | 原因・対処 |
+| --- | --- |
+| `start-public.ps1` で "No saved config" | 先に `setup-public.ps1` を実行してください（3.3）。 |
+| "The saved config could not be decrypted" | DPAPI は Windows ユーザーごとです。セットアップしたのと同じユーザーで実行してください。 |
+| `refusing to start ... MCP_WORKSPACE_ROOT: ...` | フォルダは既存・絶対パス・ローカル・ドライブのルート以外・このリポジトリと重ならないことが必要です。 |
+| `refusing to start: edit jobs cannot be enabled: ... --version failed` | CLI が無いか壊れています。インストールするか、`MCP_CLAUDE_PATH` / `MCP_CODEX_PATH` に `.exe` の絶対パスを設定してください。 |
+| `warning: ... differs from the tested version` | 情報表示のみで、サーバーは動き続けます。CLI のオプションが変わった場合はリポジトリを更新してください。 |
+| Gemini で `redirect_uri` 付きのエラー画面が出る | 初回接続では想定どおりです。`setup-public.ps1 -SetRedirect "<uri>"` を実行し、再起動して再接続してください。 |
+| 同意画面で試行回数の上限と表示される | 15 分以内に 5 回パスワードを間違えるとロックされます。時間をおいて再試行してください。 |
+| Gemini から再サインインを求められる | リフレッシュトークンの期限切れ（30 日未使用）、失効、または `refresh-tokens.json` の削除です。一度サインインしてください。 |
+| `job_submit` / `action_run` が `error: busy` を返す | 同時に実行できるのは編集 1 / 調査 2 / アクション 1 件です。`job_wait` で待つか、`continue_from` / `after` で予約してください。 |
+| ジョブが `resume_failed` で `failed` | CLI がセッションを再開できませんでした。`continue_from` なしで投入するか、別エンジンで継続（handoff）してください。 |
+| ジョブが `parent_failed` で `failed` | 予約元のジョブが成功しませんでした。 |
+| ジョブが `gateway_restarted` で `failed` | 実行中にサーバーが停止しました。未完了のジョブは再開されません。 |
+| GPT ジョブが `expired` | `-GptAutoStart` が無効で、30 分以内に誰も承認しませんでした。 |
+| GPT ジョブが `gpt_usage_limit` で失敗 | ChatGPT プランの使用上限です。時間をおいて再実行してください。 |
+| アクションが `input_mismatch` / `action_invalid` で失敗 | `action_admin.py show <name>` と `action_admin.py test <name>` で確認してください。 |
+| 公開 URL が 502 を返す | サーバーが起動していないか、Funnel の転送先ポートが違います（`tailscale funnel status`）。 |
+
+## 8. 更新と削除
+
+**更新：**
+
+```powershell
+git pull
+.\.venv\Scripts\python.exe -m pip install -r requirements-public.txt
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -CheckConfig
+```
+
+その後、サーバー（またはスケジュールタスク）を再起動します。`.private\`、`actions.json`、`.jobs\` はそのまま残ります。
+
+**削除：**
+
+1. Gemini の連携設定から連携を解除します。
+2. `autostart.ps1 -Uninstall` を実行し、動いているサーバーを停止します。
+3. ポートの公開をやめます：`tailscale funnel reset`（Serve/Funnel の設定がすべて消えます。他のサービスも公開して
+   いる場合は 8766 の項目だけを無効にしてください。`tailscale funnel status` で確認できます）。
+4. リポジトリのフォルダを削除します（`.private\`、`.jobs\`、`logs\`、`actions.json` も消えます）。作業フォルダには
+   触れません。

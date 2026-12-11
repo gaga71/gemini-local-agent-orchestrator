@@ -1,0 +1,329 @@
+# ARCHITECTURE.md — Technical specification
+
+[日本語版 / Japanese](docs/ja/ARCHITECTURE.md)
+
+This is the authoritative technical description of **gemini-local-agent-orchestrator**. When this document and other
+docs disagree, this one wins; when this document and the code disagree, the code wins (please open an issue).
+For the threat model see [SECURITY.md](SECURITY.md).
+
+## 1. Components
+
+| File | Role |
+| --- | --- |
+| `public_server.py` | Public (auth-required) mode. Flask + Authlib OAuth 2.0 authorization server and the Streamable HTTP MCP endpoint `/mcp`, served by waitress on `127.0.0.1:8766` (16 threads). |
+| `jobs.py` | Job manager: queue, slots, scheduling, worker launch (Windows Job Object), snapshots, diffs, reports, resume / handoff. |
+| `workspace.py` | Workspace root validation and the read-only `workspace_*` tools; exclusion rules; snapshot scanning. |
+| `actions.py` | `actions.json` schema, validation, placeholder substitution, `action_list` / `action_run` definitions, `run-http` helper. |
+| `action_admin.py` | Operator CLI to add / test / list / remove actions. |
+| `job_admin.py` | Operator CLI to approve / reject jobs that require local approval. |
+| `setup-public.ps1` / `public_setup.py` | Interactive initial setup; writes the DPAPI-encrypted config `.private\public-config.dpapi`. |
+| `start-public.ps1` | Decrypts the config into process-only `MCP_*` variables and starts `public_server.py`. |
+| `autostart.ps1` | Registers a Task Scheduler task that runs `start-public.ps1` at logon. |
+| `server.py` | Local-only verification server (`127.0.0.1:8765`, no auth, `read_sample` only). Never expose it. |
+
+Dependencies of the public mode: `Authlib>=1.9,<2`, `Flask>=3,<4`, `waitress>=3,<4`. Everything else is the Python
+standard library.
+
+## 2. OAuth 2.0 and MCP flow
+
+```mermaid
+sequenceDiagram
+    participant G as Gemini (web)
+    participant T as Tailscale Funnel
+    participant S as public_server.py
+    participant U as Operator (browser)
+    G->>T: GET /.well-known/oauth-protected-resource/mcp
+    T->>S: (proxied to 127.0.0.1:8766)
+    S-->>G: resource metadata (RFC 9728), scope mcp:bridge
+    G->>S: GET /.well-known/oauth-authorization-server (RFC 8414)
+    G->>U: redirect to /oauth/authorize (PKCE S256, redirect_uri)
+    U->>S: operator password (scrypt check, lockout)
+    S-->>G: 302 redirect_uri?code=... (code valid 5 min, single use)
+    G->>S: POST /oauth/token (client secret + code_verifier)
+    S-->>G: access token (1 h) + refresh token (30 days)
+    G->>S: POST /mcp  Authorization: Bearer <access>
+    S-->>G: JSON-RPC result (tools/list, tools/call, ...)
+    G->>S: POST /oauth/token grant_type=refresh_token
+    S-->>G: new access token, SAME refresh token, expiry reset to now + 30 days
+```
+
+Endpoints:
+
+| Path | Purpose |
+| --- | --- |
+| `/.well-known/oauth-protected-resource` and `.../mcp` | Protected resource metadata (RFC 9728). |
+| `/.well-known/oauth-authorization-server` | Authorization server metadata (RFC 8414). |
+| `/oauth/authorize` | Consent page (GET) and password check (POST). |
+| `/oauth/token` | `authorization_code` and `refresh_token` grants. `resource`, if sent, must equal `<base>/mcp` (RFC 8707). |
+| `/oauth/revoke` | Token revocation (RFC 7009); revokes the access + refresh pair. |
+| `/mcp` | MCP JSON-RPC over HTTP POST, Bearer token required (GET / DELETE → 405). |
+
+Rules enforced by the server:
+
+- **One pre-registered confidential client** (no dynamic registration). Secret stored as SHA-256 only;
+  `client_secret_basic` or `client_secret_post`.
+- **PKCE S256 only.** `plain` and missing challenges are rejected.
+- **redirect_uri** must exactly equal a registered value, and registered values must be on one of Google's official
+  hosts (`oauth-redirect[-sandbox|-test].googleusercontent.com`) with path `/r/<id>` or `/a/<id>`.
+- **Scope:** a single scope, `mcp:bridge`. Refresh tokens saved under an older scope are not restored.
+- **Operator authentication:** scrypt hash; 5 failures within 15 minutes lock sign-in.
+- **Token storage:** authorization codes and access tokens are kept in memory as SHA-256 hashes and die with the
+  process. Refresh tokens are **non-rotating** (required by Google persistent linking) with a **sliding 30-day expiry**;
+  their SHA-256 hashes (never the plain values) plus client ID, resource, scope and expiry are written atomically to
+  `.private\refresh-tokens.json` (max 20 entries) and restored at startup if client ID and resource still match.
+- **Request hygiene:** `Host` must be the public host or `127.0.0.1/localhost:<port>`; `Origin`, if present, must be
+  the public base URL; JSON bodies only; 64 KB request limit (Flask `MAX_CONTENT_LENGTH`; 1 MB on Waitress). The access log records method, path, status and fixed
+  reason tags only.
+
+MCP: protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`; stateless (no session header, no SSE). Batch requests
+are rejected. Tool results are JSON text in `content[0].text` with `isError` set on failure.
+
+## 3. Server modes
+
+| Settings | Mode | Tools |
+| --- | --- | --- |
+| (none) | read-only | `read_sample` |
+| `MCP_JOBS_ENABLED=1` only | dummy-project jobs (verification) | `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`; every job needs `job_admin.py approve` |
+| `MCP_WORKSPACE_ROOT=<folder>` | **direct-edit mode** (normal use) | all 11 tools: `read_sample`, `job_submit`, `job_get`, `job_cancel`, `job_list`, `job_wait`, `workspace_list`, `workspace_read`, `workspace_search`, `action_list`, `action_run` |
+
+`MCP_GPT_ENABLED=1` adds the `engine` argument. In direct-edit mode, Claude jobs and action jobs start automatically;
+GPT jobs start automatically only with `MCP_GPT_AUTO_START=1`, otherwise they wait up to 30 minutes for
+`job_admin.py approve`.
+
+## 4. Jobs
+
+### 4.1 Kinds and slots
+
+| Kind (`mode`) | Created by | Concurrent limit | Writes files? |
+| --- | --- | --- | --- |
+| `edit` | `job_submit` (default) | **1** (pending + running) | yes, directly in the workspace |
+| `research` | `job_submit(mode="research")` | **2**, alongside the edit job | no (no snapshot, no diff) |
+| `action` | `action_run` | **1** | only its output file under `outputs\` (plus whatever the registered command does) |
+| scheduled (any kind) | `continue_from` / `after` pointing at an unfinished job | **5** in total; do not use the slots above while waiting | — |
+
+When a slot is full the call returns `error: "busy"` with the active job IDs.
+
+### 4.2 State machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: job_submit / action_run
+    pending --> pending: scheduled (wait_for parent)
+    pending --> running: slot free (auto start)\nor approved (GPT without auto-start)
+    pending --> failed: parent_failed / handoff_unavailable
+    pending --> expired: approval_timeout (30 min)
+    pending --> rejected: rejected_by_operator
+    pending --> cancelled: job_cancel
+    running --> succeeded
+    running --> failed: timeout / cli_failed / resume_failed / ...
+    running --> cancelled: job_cancel
+    succeeded --> [*]
+    failed --> [*]
+    cancelled --> [*]
+    expired --> [*]
+    rejected --> [*]
+```
+
+Terminal states: `succeeded`, `failed`, `cancelled`, `expired`, `rejected`. Common `reason` codes:
+
+| Group | Codes |
+| --- | --- |
+| Stopped by the gateway | `cancelled`, `timeout`, `output_limit` (2 MB stdout+stderr), `gateway_shutdown`, `gateway_restarted`, `gpt_usage_limit` |
+| Worker result | `cli_failed`, `cli_output_invalid`, `cli_reported_error`, `model_mismatch`, `resume_failed`, `launch_failed`, `cli_changed` |
+| Scheduling | `parent_failed`, `handoff_unavailable`, `approval_timeout` |
+| Post-run safety checks | `base_modified`, `files_written_outside_work`, `unsafe_work_tree`, `report_unavailable`, `diff_unavailable` |
+| Workspace | `workspace_unavailable`, `workspace_unsafe`, `workspace_too_large`, `workspace_error` |
+| Actions | `action_invalid`, `action_mismatch`, `input_mismatch`, `input_unavailable`, `action_invalid_input`, `output_unavailable` |
+
+Unfinished jobs found at startup are marked `failed` / `gateway_restarted` and are never resumed automatically.
+The newest 50 job folders are kept in `.jobs\`; older finished ones are deleted automatically.
+
+### 4.3 Edit job lifecycle (direct-edit mode)
+
+1. Snapshot the workspace into `.jobs\<id>\base` (comparison only; excluded names and `outputs\` are skipped;
+   limits 5,000 files / 100 MB; links and junctions are never followed).
+2. Launch the worker with the workspace as `cwd`, the instruction on **stdin** after a fixed preamble.
+3. Supervise: per-job timeout (`timeout_min`, default 20, max 60), output limit, cancellation.
+4. Rescan, build a unified diff (256 KB cap) and the changed-file list, run the safety checks, save the report.
+5. **No rollback**: changes stay in the workspace whatever the final state.
+
+### 4.4 `job_submit` arguments
+
+| Argument | Values | Default |
+| --- | --- | --- |
+| `instruction` | 1–8000 characters, no control characters except tab / newline | required |
+| `mode` | `edit` / `research` | `edit`; with `continue_from`, the parent's mode |
+| `engine` | `claude` / `gpt` (only with `MCP_GPT_ENABLED=1`) | parent's engine with `continue_from`; `gpt` for `research` when GPT is enabled; otherwise `claude` |
+| `model` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` | see 4.6; same engine continuation keeps the parent's |
+| `effort` | `low` / `medium` / `high` / `xhigh` / `max` | see 4.6; same engine continuation keeps the parent's |
+| `continue_from` | 32-hex job ID | — |
+| `timeout_min` | 1–60 | 20 (never inherited) |
+
+Other job tools:
+
+- `job_wait(job_ids[1..5], timeout_sec 0..45, default 30)` returns `done`, `waited_sec` and each job's summary as soon
+  as all listed jobs are terminal or the time is up. At most 4 waiters at once.
+- `job_get(job_id, detail="summary"|"full")`. **Summary (default):** state, engine, mode, model, effort, continuation,
+  `scheduled_after`, `resumable`, report cut to 4,000 characters, up to 100 changed files, `diff_available`,
+  `skipped_count`, a `hint`; running GPT jobs also show `progress` (events, commands run, latest message).
+  **Full:** whole report (32,000 chars), all changes, diff (64,000 chars), skipped list.
+- `job_list(state="all"|"active", limit 1..50, default 20)` returns jobs (newest first) and slot usage.
+- `job_cancel(job_id)` cancels pending / scheduled jobs or terminates a running job's whole process tree.
+
+### 4.5 Continuation: resume, handoff, scheduling
+
+`continue_from=<job_id>`:
+
+| Parent | Same engine, session recorded | Different engine / no session / action parent |
+| --- | --- | --- |
+| finished | **resume** the native session (`claude --resume <uuid>` / `codex exec resume <thread_id>`) | **handoff**: new session whose stdin starts with a fixed preamble, then the parent's instruction (≤ 4,000 chars), report (≤ 12,000 chars) and changed files (≤ 100), then the new instruction |
+| not finished | **scheduled**: stays `pending` with `wait_for`; when the parent succeeds the method above is chosen; any other outcome → `failed` / `parent_failed` (propagates down the chain) | same |
+
+- A resume that fails ends as `resume_failed`; it never silently falls back to a new session. A later continuation of
+  that job uses handoff.
+- Two jobs never use the same session concurrently (`session_in_use`).
+- `action_run(after=<job_id>)` uses the same scheduling mechanism. An edit / research job can `continue_from` an
+  action job to work on its output (always a handoff; default engine `claude`, mode `edit`).
+
+### 4.6 Workers: arguments and default models
+
+**Claude Code** (always):
+
+```text
+claude --print --restricted --safe-mode --strict-mcp-config
+       --tools <Read,Edit,Write | Read>
+       --permission-mode acceptEdits --permission-prompts none
+       --model <model> --effort <effort> --output-format json
+       [--session-id <uuid> | --resume <uuid>]
+```
+
+`edit` → `--tools Read,Edit,Write`; `research` → `--tools Read`. No shell, no MCP servers, no fallback model.
+
+**Codex CLI** (`engine="gpt"`):
+
+```text
+codex exec [resume] --ignore-user-config --ignore-rules --skip-git-repo-check --json
+      -c approval_policy="never" -c windows.sandbox="elevated"
+      --model <model> -c model_reasoning_effort="<effort>"
+      edit:     -c sandbox_mode="workspace-write" -c sandbox_workspace_write.network_access=false
+      research: -c sandbox_mode="read-only" -c web_search="live"
+      [<thread_id>] -
+```
+
+Defaults:
+
+| Engine / mode | Model | Effort |
+| --- | --- | --- |
+| claude / edit | `claude-opus-5-5` | `xhigh` |
+| claude / research | `claude-fable-5-2` | `high` |
+| gpt / edit and research | `gpt-6-luna` | `xhigh` |
+
+Launch details common to both:
+
+- **Executable lookup:** `MCP_CLAUDE_PATH` / `MCP_CODEX_PATH` (absolute path) → default install location
+  (`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`; Codex standalone
+  `%CODEX_HOME%`/`%USERPROFILE%\.codex\packages\standalone\releases\<tested version>\bin\codex.exe`) → `PATH`.
+- **Version check:** `--version` runs at startup. A version other than the tested one (`CLAUDE_EXPECTED_VERSION`,
+  `CODEX_EXPECTED_VERSION` in `jobs.py`) only logs a **warning**; the server refuses to start only if `--version`
+  itself fails. The executable's SHA-256 is recorded at startup and re-checked before every launch (`cli_changed`).
+- **Process:** created suspended, assigned to a Windows Job Object with `KILL_ON_JOB_CLOSE`, then resumed; no shell;
+  no console window. Cancel / timeout / server exit kill the whole tree.
+- **Environment:** allow-list only (system paths, profile dirs, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, …) plus
+  `DISABLE_AUTOUPDATER=1`; any `MCP_*` or secret-looking name (`API_KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
+  `CREDENTIAL`) is removed.
+- `model` / `effort` / session IDs are validated and only ever placed in fixed option-value positions in argv.
+
+## 5. Workspace tools and exclusions
+
+The root is fixed by the operator (`-WorkspaceRoot`). It must exist, be absolute, on a local (non-network) drive, not a
+drive root, contain no `.`/`..`, have no link or junction in any level, and not overlap the bridge folder.
+MCP clients pass only relative paths, which are matched component by component against real directory entries.
+
+Hidden from list / read / search / snapshots / diffs: directories `.git .hg .svn .venv venv node_modules __pycache__
+.private .jobs .claude .codex .ssh .aws`; files `.npmrc .pypirc .netrc .git-credentials`; suffixes `.pem .key .pfx
+.p12 .dpapi`; any `.env*` except `.env.example`, `.env.sample`, `.env.template`. Links and junctions are listed but
+never followed. Limits: list 1,000 entries; read 1 MB / 64,000 chars; search 3,000 files / 30 MB / 5 s / 200 hits.
+Responses never contain the absolute root path.
+
+## 6. `actions.json`
+
+Managed with `action_admin.py` (or by hand). It is **not** writable through MCP and is re-read on every
+`action_list` / `action_run` (no restart). Invalid entries are skipped individually.
+
+```json
+{"version": 1, "actions": {"<name>": { "type": "cli" | "http", ... }}}
+```
+
+Common fields:
+
+| Field | Rule |
+| --- | --- |
+| name (key) | `^[a-z][a-z0-9_]{0,31}$`, not a Windows device name; max 100 actions; file ≤ 1 MB |
+| `description` | required, ≤ 500 chars (shown to Gemini) |
+| `input` | `required` / `optional` / `none`; default `required` if `{text}`/`{input}`/stdin is used, else `none` |
+| `output_ext` | `""` or `.ext` (lowercase, 1–8 chars); requires `{output}` (or HTTP `response: "file"`) |
+| `timeout_sec` | 10–3600, default 600 |
+
+`type: "cli"`: `argv` (list, program first, ≤ 64 items; placeholders not allowed in `argv[0]`), `cwd` (absolute or
+containing `{workspace}`; default = workspace), `stdin` (bool: pass `text` as UTF-8 stdin), `env` (no `MCP_*`).
+Launched without a shell; `.bat`/`.cmd` refuse substituted values containing `" % ! ^ & | < >` or newlines.
+
+`type: "http"`: `method` `POST`/`GET`/`PUT`, `url` on `http://127.0.0.1` or `http://localhost` only (no placeholders
+in host/port; redirects to other hosts refused), `headers`, `body` (JSON) **or** `body_text`, `response`
+`file`/`text`. Sent by a child process (`actions.py run-http`) so it is supervised like a CLI action.
+
+Placeholders, substituted once (no re-expansion): `{input}` absolute path of `input_path`, `{text}`, `{output}`
+absolute output path `<workspace>\outputs\<name>\<job_id><ext>`, `{workspace}`. URL values are percent-encoded.
+`action_list` exposes only name, type, description, accepted inputs, output extension and timeout — never argv, URL,
+cwd or env. The job report contains the exit code, the last 4,000 chars of stdout and 2,000 of stderr, and the output
+file (relative path, size). Example: [actions.example.json](actions.example.json).
+
+## 7. Configuration
+
+`start-public.ps1` decrypts `.private\public-config.dpapi` and sets these **process-only** variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `MCP_PUBLIC_BASE_URL` | `https://<host>.<tailnet>.ts.net` (no path) |
+| `MCP_PUBLIC_PORT` | listen port on 127.0.0.1 (8766; 8765 is reserved for `server.py`) |
+| `MCP_OAUTH_CLIENT_ID` | pre-registered client ID |
+| `MCP_OAUTH_CLIENT_SECRET_SHA256` | 64 hex chars |
+| `MCP_OAUTH_REDIRECT_URIS` | space / comma separated official Google redirect URIs |
+| `MCP_OPERATOR_PASSWORD_SCRYPT` | `scrypt:N:r:p:salt:hash` |
+| `MCP_JOBS_ENABLED` | `1` enables jobs (implied by the next two) |
+| `MCP_WORKSPACE_ROOT` | direct-edit mode workspace (`-WorkspaceRoot`) |
+| `MCP_GPT_ENABLED` | `1` allows `engine="gpt"` (`-EnableGpt`) |
+| `MCP_GPT_AUTO_START` | `1` starts GPT jobs without approval (`-GptAutoStart`; needs the two above) |
+| `MCP_LOG_FILE` | append stderr to this file (`-LogFile`; rotated at 5 MB) |
+| `MCP_CLAUDE_PATH` | optional absolute path to `claude.exe` (set it yourself) |
+| `MCP_CODEX_PATH` | optional absolute path to `codex.exe` (set it yourself) |
+
+Invalid or missing values make the server refuse to start (fail closed); error messages name the variable, never the
+value. `public_server.py --check-config` validates without starting or touching token storage.
+
+## 8. Files on disk
+
+| Path | Content | In git? |
+| --- | --- | --- |
+| `.private\public-config.dpapi` | DPAPI-encrypted config (hashes, URLs) | no |
+| `.private\refresh-tokens.json` | SHA-256 hashes of refresh tokens + expiry | no |
+| `.jobs\<id>\` | `job.json`, instruction, report, diff, `base\` snapshot | no |
+| `logs\public-server.log` | server log | no |
+| `actions.json` | registered actions | no |
+| `.action-test\` | `action_admin.py test` outputs | no |
+| `<workspace>\outputs\<name>\` | action outputs | (workspace) |
+
+## 9. Testing
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 public_selftest.py     # OAuth, metadata, MCP, token persistence (in-process)
+.\.venv\Scripts\python.exe -X utf8 workspace_selftest.py  # root checks, exclusions, direct-edit jobs
+.\.venv\Scripts\python.exe -X utf8 jobs_selftest.py       # job machinery with a fake Claude CLI
+.\.venv\Scripts\python.exe -X utf8 gpt_selftest.py        # GPT worker with a fake Codex CLI
+.\.venv\Scripts\python.exe -X utf8 actions_selftest.py    # actions.json, action_admin, action_run
+```
+
+The self-tests use temporary folders and fake CLIs launched through the real `SubprocessLauncher` (Job Object,
+suspended start, stdin, output limit); they never start the real CLIs, read real secrets or touch the real workspace.
+`smoke_test.py [port]` checks the local-only `server.py`. For an end-to-end check, run
+`start-public.ps1 -CheckConfig`, then start the server and call `read_sample` from Gemini.
