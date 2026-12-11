@@ -5,14 +5,14 @@
 .DESCRIPTION
   -Install    Registers the task "gemini-local-agent-orchestrator" for the current user. At logon (30 s delay) it runs:
                 powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File <here>\start-public.ps1
-                  -WorkspaceRoot <WorkspaceRoot> -EnableGpt -GptAutoStart -LogFile <here>\logs\public-server.log
+                  -WorkspaceRoot <WorkspaceRoot> [-EnableGpt [-GptAutoStart]] -LogFile <here>\logs\public-server.log
+              By default only Claude Code is enabled; -EnableGpt / -GptAutoStart are passed to the task only
+              when you give them to -Install.
               Runs only while you are logged on (Interactive, not elevated), so the DPAPI-protected config can be
               decrypted (same Windows user) and no password is stored in Task Scheduler.
               No time limit; a second copy is not started while one runs; restarted up to 3 times (every
               1 minute) when the task fails; also starts / keeps running on battery.
-              NOTE: -GptAutoStart means GPT jobs start without local approval and GPT can read files outside
-              the workspace. Remove the task (-Uninstall) if you do not want that.
-              Re-running -Install replaces the task (for example to change -WorkspaceRoot).
+              Re-running -Install replaces the task (for example to change -WorkspaceRoot or the GPT switches).
               The task is not started now; use Start-ScheduledTask (printed below) or log on again.
   -Uninstall  Removes the task (and a task registered under the old name "gemini-sample-bridge", if any).
               A server that is already running is left alone (stop it yourself).
@@ -20,9 +20,17 @@
               20 lines of logs\public-server.log.
   -WorkspaceRoot <folder>
               Folder for direct-edit mode (required with -Install, e.g. C:\workspace). Must exist at -Install.
+  -EnableGpt  (-Install only, optional) Also enable the Codex (GPT) worker in the task. GPT jobs then wait
+              for local approval with job_admin.py unless -GptAutoStart is also given.
+  -GptAutoStart
+              (-Install only, optional; requires -EnableGpt) GPT jobs start without local approval.
+              WARNING: Codex's sandbox can READ files outside the workspace, so anyone holding a token could
+              then have GPT read other files your Windows user can read (credentials too).
 
 .EXAMPLE
-  .\autostart.ps1 -Install
+  .\autostart.ps1 -Install -WorkspaceRoot C:\workspace
+  .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -EnableGpt
+  .\autostart.ps1 -Install -WorkspaceRoot C:\workspace -EnableGpt -GptAutoStart
   .\autostart.ps1 -Status
   .\autostart.ps1 -Uninstall
 #>
@@ -31,7 +39,9 @@ param(
     [switch] $Install,
     [switch] $Uninstall,
     [switch] $Status,
-    [string] $WorkspaceRoot = ''
+    [string] $WorkspaceRoot = '',
+    [switch] $EnableGpt,
+    [switch] $GptAutoStart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,8 +84,16 @@ function Get-Listeners {
 
 $selected = @($Install, $Uninstall, $Status) | Where-Object { $_ }
 if (@($selected).Count -ne 1) {
-    Write-Host 'Usage: .\autostart.ps1 -Install -WorkspaceRoot C:\workspace | -Uninstall | -Status'
+    Write-Host 'Usage: .\autostart.ps1 -Install -WorkspaceRoot C:\workspace [-EnableGpt [-GptAutoStart]] | -Uninstall | -Status'
     Write-Host '  (specify exactly one of -Install / -Uninstall / -Status; see Get-Help .\autostart.ps1 -Detailed)'
+    exit 2
+}
+if (($EnableGpt -or $GptAutoStart) -and -not $Install) {
+    Write-Host '-EnableGpt / -GptAutoStart can only be used with -Install.'
+    exit 2
+}
+if ($GptAutoStart -and -not $EnableGpt) {
+    Write-Host '-GptAutoStart requires -EnableGpt (for example: -Install -WorkspaceRoot C:\workspace -EnableGpt -GptAutoStart).'
     exit 2
 }
 
@@ -97,8 +115,11 @@ if ($Install) {
     }
 
     $user = "$env:USERDOMAIN\$env:USERNAME"
+    $gptArgs = ''
+    if ($EnableGpt) { $gptArgs += '-EnableGpt ' }
+    if ($GptAutoStart) { $gptArgs += '-GptAutoStart ' }
     $arguments = ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -WorkspaceRoot "{1}" ' +
-                  '-EnableGpt -GptAutoStart -LogFile "{2}"') -f $StartScript, $ws, $LogFile
+                  '{2}-LogFile "{3}"') -f $StartScript, $ws, $gptArgs, $LogFile
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments -WorkingDirectory $Root
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $trigger.Delay = 'PT30S'
@@ -117,7 +138,14 @@ if ($Install) {
     }
     Write-Host "  workspace : $ws"
     Write-Host "  log       : $LogFile"
-    Write-Host '  WARNING   : -GptAutoStart is on: GPT jobs start without approval and can read files outside the workspace.'
+    if ($GptAutoStart) {
+        Write-Host '  GPT       : enabled, auto-start (no local approval)'
+        Write-Host '  WARNING   : -GptAutoStart is on: GPT jobs start without approval and can read files outside the workspace.' -ForegroundColor Yellow
+    } elseif ($EnableGpt) {
+        Write-Host '  GPT       : enabled, jobs wait for local approval (job_admin.py approve <job_id>)'
+    } else {
+        Write-Host '  GPT       : disabled (Claude Code only; add -EnableGpt to enable it)'
+    }
     $listeners = @(Get-Listeners)
     if ($listeners.Count -gt 0) {
         Write-Host ("  Port {0} is already in use ({1})." -f $Port,

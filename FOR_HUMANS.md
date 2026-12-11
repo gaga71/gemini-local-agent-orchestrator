@@ -112,7 +112,7 @@ tools. Examples:
 | "Have Claude add input validation to `app.py`, then show me the diff." | `job_submit(mode="edit")`, `job_wait`, `job_get(detail="full")` |
 | "In parallel, have GPT research current best practices for retry logic and cite sources." | `job_submit(engine="gpt", mode="research")` |
 | "Continue the last job: also add tests." | `job_submit(continue_from=<job_id>)` (resumes the same session) |
-| "When that edit finishes, run the tests." | `action_run(name="run_tests", after=<job_id>)` |
+| "When that edit finishes, count the lines of `app.py`." | `action_run(name="count_lines", input_path="app.py", after=<job_id>)` |
 | "Use a lighter model with low effort for this rename." | `job_submit(model=..., effort="low")` |
 | "Give this big refactor 45 minutes." | `job_submit(timeout_min=45)` |
 | "What is running right now? Cancel the research job." | `job_list(state="active")`, `job_cancel` |
@@ -134,11 +134,10 @@ Placeholders: `{input}` (absolute path of the input file), `{text}`, `{output}` 
 bridge), `{workspace}` (absolute workspace path).
 
 ```powershell
-# run_tests: run pytest in the workspace, no input
-.\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli run_tests `
-  --desc "Run the project's test suite in the workspace" `
-  --cwd '{workspace}' --input none --timeout 900 `
-  -- "C:\path\to\python.exe" -m pytest -q
+# count_lines: count the lines of a workspace file (read-only; runs no code from the workspace)
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli count_lines `
+  --desc "Count the lines of a text file in the workspace" --timeout 60 `
+  -- "C:\path\to\python.exe" -I -c 'import sys, pathlib; print(len(pathlib.Path(sys.argv[1]).read_bytes().splitlines()))' '{input}'
 
 # convert_file: convert a workspace file with a local tool, write an .html output
 .\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli convert_file `
@@ -153,7 +152,7 @@ bridge), `{workspace}` (absolute workspace path).
   --field prompt='{text}' --field max_items=20 --response file --ext .json
 
 # Try, inspect, remove
-.\.venv\Scripts\python.exe -X utf8 action_admin.py test run_tests --workspace "C:\workspace"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test count_lines --input-file "C:\workspace\README.md"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test convert_file --input-file "C:\workspace\README.md"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test local_api --text "hello"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py list
@@ -164,19 +163,28 @@ bridge), `{workspace}` (absolute workspace path).
 Outputs go to `<workspace>\outputs\<action_name>\<job_id><ext>`; `outputs\` is excluded from edit-job snapshots and
 diffs. See [actions.example.json](actions.example.json) for the file format and [ARCHITECTURE.md](ARCHITECTURE.md#6-actionsjson)
 for every field. Gemini only ever sees the action name, description and accepted inputs — never the command line.
+Prefer actions that only read or convert files. An action that runs code from the workspace (for example a test
+runner) runs code the AI can edit, with your rights and outside any sandbox — see [SECURITY.md](SECURITY.md).
 
 ## 6. Auto-start and logs
 
 ```powershell
+# Claude Code only (default)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace"
+# Optional: also Codex (GPT); jobs wait for approval with job_admin.py
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt
+# Optional: Codex jobs also start without approval (read SECURITY.md first)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninstall
 ```
 
 - `-Install` registers a Task Scheduler task `gemini-local-agent-orchestrator` that runs at your logon (30 s delay),
-  only while you are logged on, with `-EnableGpt -GptAutoStart` and `-LogFile logs\public-server.log`. It restarts up
-  to 3 times on failure. Run `-Install` again to change the workspace. Start it now with
-  `Start-ScheduledTask -TaskName gemini-local-agent-orchestrator`.
+  only while you are logged on, with `-LogFile logs\public-server.log`. `-EnableGpt` / `-GptAutoStart` are passed to
+  the server only if you give them to `-Install` (`-GptAutoStart` requires `-EnableGpt`); by default only Claude Code
+  is enabled. It restarts up to 3 times on failure. Run `-Install` again to change the workspace or the GPT switches.
+  Start it now with `Start-ScheduledTask -TaskName gemini-local-agent-orchestrator`.
 - `-Status` shows the task state, who listens on port 8766, and the last 20 log lines.
 - Logs: `logs\public-server.log` (rotated to `.1` at startup when over 5 MB). It contains method, path, status and
   fixed reason tags — never tokens, query strings or request bodies. Follow it live with

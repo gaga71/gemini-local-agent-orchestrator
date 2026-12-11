@@ -15,8 +15,9 @@ usage:
   python -X utf8 action_admin.py test <name> [--text "こんにちは" | --input-file PATH] [--workspace C:\workspace]
 
 例 (PowerShell。プレースホルダは必ず単引用符で囲む):
-  python -X utf8 action_admin.py add-cli run_tests --desc "作業フォルダのテストを実行する" `
-      --input none --timeout 900 -- C:\path\to\python.exe -m pytest -q
+  python -X utf8 action_admin.py add-cli count_lines --desc "作業フォルダ内のファイルの行数を数える (読み取りのみ)" `
+      --timeout 60 -- C:\path\to\python.exe -I -c `
+      'import sys, pathlib; print(len(pathlib.Path(sys.argv[1]).read_bytes().splitlines()))' '{input}'
   python -X utf8 action_admin.py add-cli convert_file --desc "Markdown を HTML に変換する" --ext .html `
       --cwd C:\path\to\mytool -- C:\path\to\mytool\mytool.exe --in '{input}' --out '{output}'
   python -X utf8 action_admin.py add-http local_api --desc "ローカル API でテキストから結果を生成する" `

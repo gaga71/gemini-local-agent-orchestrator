@@ -10,7 +10,9 @@ user's Windows PC. Follow this document step by step. Do not skip the success ch
 
 1. **Never ask for secrets in chat.** Do not ask for, accept, echo, log or store the operator password, the OAuth
    client secret, tokens, or the redirect ID beyond what the user pastes into a command themselves. If the user pastes
-   a secret into the chat anyway, tell them to rotate it (`setup-public.ps1 -RotateClientSecret`) and do not reuse it.
+   a secret into the chat anyway, do not reuse it, and tell them to follow the steps in
+   [SECURITY.md §7](SECURITY.md#7-revocation-and-incident-response) for what leaked (client secret, operator
+   password, or token).
 2. **Never read `.private\`.** Do not open, list, copy, decrypt, print or `git add` anything under `.private\`
    (`public-config.dpapi`, `refresh-tokens.json`). Checking whether `.private\public-config.dpapi` *exists* with
    `Test-Path` is the only allowed access.
@@ -132,17 +134,20 @@ Gemini (recommended model: **Gemini 4 Neon**): "Call read_sample." — it should
 
 ## 8. Optional: start at logon
 
-Only if the user wants it:
+Only if the user wants it. Use the same GPT choice as in step 1: add `-EnableGpt` only if the user enabled the Codex
+(GPT) worker, and `-GptAutoStart` only if they also chose auto-start (`-GptAutoStart` requires `-EnableGpt`). Without
+them, the task starts Claude Code only.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "<workspace>"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
 ```
 
-Note: `-Install` always passes `-EnableGpt -GptAutoStart`. If the user declined auto-start for GPT, tell them so and
-do not install the task without their explicit agreement.
+For example `... -Install -WorkspaceRoot "<workspace>" -EnableGpt` (GPT jobs wait for local approval) or
+`... -Install -WorkspaceRoot "<workspace>" -EnableGpt -GptAutoStart`.
 
-**Success:** `-Status` shows the task `gemini-local-agent-orchestrator` as `Ready` or `Running`.
+**Success:** `-Status` shows the task `gemini-local-agent-orchestrator` as `Ready` or `Running`, and its
+`arguments` line contains `-EnableGpt` / `-GptAutoStart` only as the user chose.
 
 ## 9. Optional: self-tests
 

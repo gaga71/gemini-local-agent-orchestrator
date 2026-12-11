@@ -42,7 +42,7 @@ flowchart LR
    (Codex jobs too when `-GptAutoStart` is set; otherwise they wait for local approval).
 3. **Chain and continue work** — `continue_from` resumes the same session (same engine) or hands off to the other
    engine; continuing an unfinished job schedules it to start when the parent succeeds.
-4. **Call your own tools** — commands and `127.0.0.1` HTTP APIs registered with `action_admin.py` (e.g. `run_tests`,
+4. **Call your own tools** — commands and `127.0.0.1` HTTP APIs registered with `action_admin.py` (e.g. `count_lines`,
    `convert_file`, `local_api`), with no server restart needed.
 5. **Stay connected** — 30-day non-rotating refresh tokens persisted as hashes, plus `autostart.ps1` for logon start.
 
@@ -63,6 +63,7 @@ Never ask me for passwords or secrets in chat; tell me which commands to run mys
 3. `.\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"` (interactive; note the client secret)
 4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"` (add `-EnableGpt -GptAutoStart` for Codex)
 5. Add a custom connector in Gemini with `https://<host>.<tailnet>.ts.net/mcp`, then `.\setup-public.ps1 -SetRedirect "<uri>"`
+6. Restart the server (stop it and run step 4 again), then connect again in Gemini
 
 ## MCP tools (direct-edit mode, 12 tools)
 

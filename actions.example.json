@@ -1,23 +1,22 @@
 {
   "version": 1,
   "actions": {
-    "run_tests": {
+    "count_lines": {
       "type": "cli",
-      "description": "Run the project's test suite (pytest) in the workspace folder. Takes no input; the test output is returned in the job report.",
+      "description": "Count the lines of a text file in the workspace. Read-only: the file is only read, never executed; the line count is returned in the job report.",
       "argv": [
         "C:\\path\\to\\python.exe",
-        "-m",
-        "pytest",
-        "-q"
+        "-I",
+        "-c",
+        "import sys, pathlib; print(len(pathlib.Path(sys.argv[1]).read_bytes().splitlines()))",
+        "{input}"
       ],
       "cwd": "{workspace}",
-      "input": "none",
+      "input": "required",
       "output_ext": "",
-      "timeout_sec": 900,
+      "timeout_sec": 60,
       "stdin": false,
-      "env": {
-        "PYTHONUTF8": "1"
-      }
+      "env": {}
     },
     "convert_file": {
       "type": "cli",

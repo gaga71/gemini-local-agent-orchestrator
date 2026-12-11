@@ -162,10 +162,12 @@ def check_definitions() -> None:
           norm is not None and norm["method"] == "GET" and norm["response"] == "text", problem or norm)
 
     example_defs, example_errors = actions.load_actions(Path(actions.__file__).resolve().parent / "actions.example.json")
-    check("actions.example.json: the generic examples (run_tests / convert_file / local_api) are all valid "
-          "(run_tests takes no input, convert_file needs a file, local_api needs text and saves a file)",
-          not example_errors and sorted(example_defs) == ["convert_file", "local_api", "run_tests"]
-          and actions.accepted_inputs(example_defs["run_tests"]) == (False, False)
+    check("actions.example.json: the generic examples (count_lines / convert_file / local_api) are all valid "
+          "(count_lines needs a file, writes none; convert_file needs a file; local_api needs text, saves a file)",
+          not example_errors and sorted(example_defs) == ["convert_file", "count_lines", "local_api"]
+          and actions.accepted_inputs(example_defs["count_lines"]) == (False, True)
+          and example_defs["count_lines"]["input"] == "required"
+          and not actions.produces_output(example_defs["count_lines"])
           and actions.accepted_inputs(example_defs["convert_file"]) == (False, True)
           and actions.accepted_inputs(example_defs["local_api"]) == (True, False)
           and example_defs["local_api"]["response"] == "file",
@@ -227,6 +229,28 @@ def check_expansion(tmp: Path) -> None:
     check("cli: cwd {workspace} and env values expanded; MCP_* removed from the child env; no stdin",
           cwd == ws and env.get("EXPAND_VAR") == f"<{text}>"
           and not any(k.upper().startswith("MCP_") for k in env) and stdin == b"", (cwd, env.get("EXPAND_VAR")))
+
+    edef, problem = actions.validate_action("env_tool", {"type": "cli", "description": "d", "argv": [PY],
+                                                          "env": {"SELFTEST_EXPLICIT_TOKEN": "explicit"}})
+    secret_names = ["SELFTEST_SERVICE_API_KEY", "SELFTEST_CLIENT_SECRET", "SELFTEST_ACCESS_TOKEN",
+                    "SELFTEST_DB_PASSWORD"]
+    canaries = {**{n: "canary" for n in secret_names}, "SELFTEST_EXPLICIT_TOKEN": "parent",
+                "SELFTEST_PLAIN_VAR": "kept"}
+    os.environ.update(canaries)
+    try:
+        _, _, e_env, _ = actions.build_invocation(edef or {}, workspace=ws)
+    finally:
+        for key in canaries:
+            os.environ.pop(key, None)
+    upper_env = {k.upper(): v for k, v in e_env.items()}
+    mixed = actions._child_env({"my_api_key": "x", "Github_Token": "x", "Db_Password": "x", "mcp_x": "x",
+                                "Path": "p"}, {})
+    check("cli env: parent variables named *API_KEY* / *SECRET* / *TOKEN* / *PASSWORD* (any case) are not inherited, "
+          "other variables are; a secret-like name set explicitly in the action's env is kept",
+          edef is not None and not any(n in upper_env for n in secret_names)
+          and upper_env.get("SELFTEST_PLAIN_VAR") == "kept" and upper_env.get("SELFTEST_EXPLICIT_TOKEN") == "explicit"
+          and mixed == {"Path": "p"},
+          (problem, sorted(k for k in upper_env if k.startswith("SELFTEST_")), mixed))
 
     sdef, _ = actions.validate_action("stdin_tool", {"type": "cli", "description": "d", "argv": [PY], "stdin": True})
     s_argv, _, _, s_stdin = actions.build_invocation(sdef or {}, text="あいう {text}", workspace=ws)

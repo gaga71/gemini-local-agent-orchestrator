@@ -294,6 +294,9 @@ Common fields:
 `type: "cli"`: `argv` (list, program first, ≤ 64 items; placeholders not allowed in `argv[0]`), `cwd` (absolute or
 containing `{workspace}`; default = workspace), `stdin` (bool: pass `text` as UTF-8 stdin), `env` (no `MCP_*`).
 Launched without a shell; `.bat`/`.cmd` refuse substituted values containing `" % ! ^ & | < >` or newlines.
+The child (CLI, and the `run-http` child below) inherits the server's environment minus `MCP_*` and any name
+containing `API_KEY`, `SECRET`, `TOKEN` or `PASSWORD` (case-insensitive); `env` entries are then added as written,
+even if their names look secret.
 
 `type: "http"`: `method` `POST`/`GET`/`PUT`, `url` on `http://127.0.0.1` or `http://localhost` only (no placeholders
 in host/port; redirects to other hosts refused), `headers`, `body` (JSON) **or** `body_text`, `response`

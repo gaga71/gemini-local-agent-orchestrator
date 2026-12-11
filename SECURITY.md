@@ -16,7 +16,7 @@ misuse. Read this page before enabling direct-edit mode. Technical details are i
 | One operator-chosen workspace folder; secrets-like names hidden | Parallel jobs: 1 edit + 2 research + 1 action |
 | Claude Code limited to `Read,Edit,Write` (edit) or `Read` (research); no shell, no MCP | Scheduling (`continue_from` / `after`), session resume and cross-engine handoff |
 | Only commands / local URLs the operator registered in `actions.json` | Register a tool once, use it from Gemini with no restart |
-| Server bound to `127.0.0.1`; secrets DPAPI-encrypted; tokens stored as hashes only | `autostart.ps1` starts everything at logon |
+| Server bound to `127.0.0.1`; secrets DPAPI-encrypted; tokens stored as hashes only | `autostart.ps1` starts the server at logon (Claude Code only unless you add `-EnableGpt`) |
 
 ## 2. What is reachable from the Internet
 
@@ -47,14 +47,18 @@ secret **and** your password. Such a party can, without further confirmation on 
 - Cancel jobs, and consume your Claude / ChatGPT plan quota.
 
 A token holder **cannot**: change the workspace root, register or change actions, change worker flags, tools,
-sandbox or bind address, read `.private\`, or obtain the client secret or password from the server.
+sandbox or bind address, or obtain the client secret or password from the server. `.private\` cannot be read
+through the direct MCP file tools (`workspace_*`) or through Claude Code workers. Codex workers are different:
+their sandbox can read outside the workspace, so with `-GptAutoStart` files such as those in `.private\` can also
+be read (see section 5).
 
 ## 4. Protections in place
 
 - **Authentication:** see section 1. Access tokens live 1 hour and only in memory; a server restart invalidates them.
   Refresh tokens are stored as SHA-256 hashes only, scoped to the client ID and resource.
 - **Secrets at rest:** the config is encrypted with Windows DPAPI (current user); the password is a scrypt hash; the
-  client secret a SHA-256. Secrets never appear in argv, environment of workers, or logs.
+  client secret a SHA-256. The bridge never puts these secrets in argv, in the environment of workers or actions,
+  or in logs.
 - **Workspace boundary:** local absolute folder only; relative paths checked component by component; links and
   junctions never followed; `.git`, `.env*`, `.ssh`, `.aws`, key files (`.pem`, `.key`, `.pfx`, `.p12`), credential
   files and the bridge's own folders hidden from the tools and from snapshots / diffs.
@@ -64,8 +68,13 @@ sandbox or bind address, read `.private\`, or obtain the client secret or passwo
   for research; approval required unless you choose `-GptAutoStart`.
 - **Actions:** only operator-registered entries; MCP sees name / description / inputs only; no shell; HTTP limited to
   `127.0.0.1` / `localhost` (redirects elsewhere refused); `.bat`/`.cmd` reject cmd.exe metacharacters in inputs.
-- **Process control:** every worker runs in a Windows Job Object (killed with its children on cancel, timeout,
-  output overflow or server exit); executable hash re-checked before each launch; minimal allow-listed environment.
+- **Process control:** every worker and action runs in a Windows Job Object (killed with its children on cancel,
+  timeout, output overflow or server exit); the worker executable's hash is re-checked before each launch.
+- **Environment variables:** Claude Code / Codex workers get only a minimal allow-list (system paths, profile
+  folders, the CLIs' config folders, …); `MCP_*` and secret-looking names are never passed. Registered actions
+  inherit your user environment **except** `MCP_*` and secret-looking names (any name containing `API_KEY`,
+  `SECRET`, `TOKEN` or `PASSWORD`, e.g. `*_API_KEY` / `*_SECRET` / `*_TOKEN` / `*_PASSWORD`, case-insensitive);
+  variables you set explicitly in the action's `env` are passed as written.
 - **Post-run checks:** a job fails if the snapshot was modified, files were written outside its work area, or the
   tree became unsafe; a diff against the pre-run snapshot is always produced for edits.
 
@@ -76,8 +85,9 @@ sandbox or bind address, read `.private\`, or obtain the client secret or passwo
   the kernel level. Workers run as your Windows user with your permissions.
 - **Codex can read outside the workspace.** Its `workspace-write` / `read-only` sandboxes restrict writes and network,
   not reads. With `-GptAutoStart`, a token holder can make GPT read other files your user can read (including
-  credentials) and return them in the report. Leave `-GptAutoStart` off if that is not acceptable. Note that
-  `autostart.ps1 -Install` always enables it.
+  credentials and the bridge's own `.private\` folder) and return them in the report. Leave `-GptAutoStart` off if
+  that is not acceptable. `autostart.ps1 -Install` enables GPT only when you pass `-EnableGpt`, and auto-start only
+  when you also pass `-GptAutoStart`.
 - **No rollback.** Edits are applied directly. Failed, cancelled or timed-out jobs keep their partial changes.
   Use git (or backups) in the workspace.
 - **Prompt injection.** Files in the workspace, web pages (GPT research) and previous reports (handoff) are input to

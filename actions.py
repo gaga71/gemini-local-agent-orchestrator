@@ -6,7 +6,9 @@ r"""運用者がローカルに登録したアクション (CLI ツール / ロ�
     {"version": 1, "actions": {"<name>": {...}}}
 
 * cli  : argv をそのまま起動する (shell は使わない)。cwd を省略すると作業フォルダ。env は os.environ から
-         MCP_* を除いたものに定義の env を上書きする。stdin: true なら text を UTF-8 で標準入力へ渡す。
+         MCP_* と秘密らしい名前 (大文字にして API_KEY / SECRET / TOKEN / PASSWORD を含むもの) を除いたものに
+         定義の env を上書きする (定義の env で明示したキーは除外しない)。stdin: true なら text を UTF-8 で
+         標準入力へ渡す。http の子プロセスも同じ規則の env で起動する。
 * http : http://127.0.0.1 / http://localhost のサービスへ 1 回リクエストする。送信は子プロセス
          (python -X utf8 actions.py run-http <run.json>) が行うので、ジョブ側からは CLI と同じに扱える。
          response "file" なら応答本文を出力ファイルへ保存し、"text" なら標準出力へ出す。
@@ -81,6 +83,7 @@ _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _HEADER_NAME_RE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}")
 _FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection"})
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SECRET_ENV_PARTS: Tuple[str, ...] = ("API_KEY", "SECRET", "TOKEN", "PASSWORD")   # 親から継承しない名前 (大文字で比較)
 _BATCH_SUFFIXES = (".bat", ".cmd")
 _CMD_SPECIAL_RE = re.compile(r'["%!^&|<>\r\n]')   # .bat/.cmd の引数で cmd.exe が解釈しうる文字
 
@@ -458,8 +461,15 @@ def _substitute_json(obj: Any, values: Mapping[str, str]) -> Any:
     return obj
 
 
+def _inherited_env_ok(name: str) -> bool:
+    """親プロセスの環境変数をアクションへ引き継いでよいか (MCP_* と秘密らしい名前は引き継がない)。"""
+    upper = name.upper()
+    return not upper.startswith("MCP_") and not any(part in upper for part in _SECRET_ENV_PARTS)
+
+
 def _child_env(source: Mapping[str, str], overrides: Mapping[str, str]) -> Dict[str, str]:
-    env = {k: v for k, v in source.items() if not k.upper().startswith("MCP_")}
+    """source から引き継いでよいものだけを残し、overrides (定義の env で明示したもの) はそのまま上書きする。"""
+    env = {k: v for k, v in source.items() if _inherited_env_ok(k)}
     for key, value in overrides.items():
         for existing in [k for k in env if k.upper() == key.upper()]:   # Windows の環境変数名は大文字小文字を区別しない
             del env[existing]

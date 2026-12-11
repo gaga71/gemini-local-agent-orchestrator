@@ -11,8 +11,9 @@
 
 1. **チャットで秘密情報を聞かない。** 運用者パスワード、OAuth クライアントシークレット、トークン、redirect の ID を
    尋ねたり、受け取ったり、表示・記録・保存したりしてはいけません（ユーザー自身がコマンドに貼り付ける場合を除く）。
-   ユーザーが誤ってチャットに秘密を貼った場合は、再発行（`setup-public.ps1 -RotateClientSecret`）を促し、その値は
-   使わないでください。
+   ユーザーが誤ってチャットに秘密を貼った場合は、その値を使わず、漏れた種類（クライアントシークレット・運用者
+   パスワード・トークン）に応じて [SECURITY.md](SECURITY.md) の 7 章「失効手順と緊急時の対応」の手順を実行するよう
+   案内してください。
 2. **`.private\` を見ない。** `.private\` 配下（`public-config.dpapi`、`refresh-tokens.json`）を開く・一覧する・
    コピーする・復号する・表示する・`git add` することは禁止です。許されるのは、`Test-Path` で
    `.private\public-config.dpapi` の**存在**を確認することだけです。
@@ -138,17 +139,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -Work
 
 ## 8. 任意：ログオン時の自動起動
 
-ユーザーが希望した場合のみ行います。
+ユーザーが希望した場合のみ行います。GPT についてはステップ 1 と同じ選択を使います。Codex（GPT）ワーカーを有効に
+した場合だけ `-EnableGpt` を、さらに自動開始を選んだ場合だけ `-GptAutoStart` を加えます（`-GptAutoStart` には
+`-EnableGpt` が必須）。どちらも付けなければ、タスクは Claude Code のみで起動します。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "<workspace>"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
 ```
 
-注意：`-Install` は常に `-EnableGpt -GptAutoStart` を付けて登録します。ユーザーが GPT の自動開始を断っていた場合は
-その旨を伝え、明示的な同意がない限りタスクを登録しないでください。
+例：`... -Install -WorkspaceRoot "<workspace>" -EnableGpt`（GPT ジョブはローカルでの承認待ち）、または
+`... -Install -WorkspaceRoot "<workspace>" -EnableGpt -GptAutoStart`。
 
-**成功条件:** `-Status` でタスク `gemini-local-agent-orchestrator` が `Ready` または `Running` と表示される。
+**成功条件:** `-Status` でタスク `gemini-local-agent-orchestrator` が `Ready` または `Running` と表示され、
+`arguments` の行に `-EnableGpt` / `-GptAutoStart` がユーザーの選択どおりにだけ含まれている。
 
 ## 9. 任意：セルフテスト
 

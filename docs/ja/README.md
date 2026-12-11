@@ -41,7 +41,7 @@ flowchart LR
    （Codex のジョブは `-GptAutoStart` 指定時のみ自動開始。未指定ならローカルでの承認待ちになります）。
 3. **作業の連鎖と継続** — `continue_from` で同じエンジンならセッションを再開し、別エンジンなら引き継ぎ（handoff）
    ます。未完了のジョブを指定すると予約実行になり、親ジョブの成功後に自動で開始します。
-4. **自分のツールを呼び出す** — `action_admin.py` で登録したコマンドや `127.0.0.1` の HTTP API（例：`run_tests`、
+4. **自分のツールを呼び出す** — `action_admin.py` で登録したコマンドや `127.0.0.1` の HTTP API（例：`count_lines`、
    `convert_file`、`local_api`）を実行できます。登録後のサーバー再起動は不要です。
 5. **接続を維持** — 30 日・非回転のリフレッシュトークンをハッシュで永続化し、`autostart.ps1` でログオン時に自動起動
    できます。
@@ -64,6 +64,7 @@ flowchart LR
 3. `.\setup-public.ps1 -BaseUrl "https://<host>.<tailnet>.ts.net"`（対話入力。クライアントシークレットを控える）
 4. `.\start-public.ps1 -WorkspaceRoot "C:\workspace"`（Codex を使うなら `-EnableGpt -GptAutoStart` を追加）
 5. Gemini に `https://<host>.<tailnet>.ts.net/mcp` でカスタム連携を追加し、`.\setup-public.ps1 -SetRedirect "<uri>"`
+6. サーバーを再起動し（停止してから手順 4 をもう一度実行）、Gemini で再度接続する
 
 ## MCP ツール（直接編集モード、計 12 ツール）
 

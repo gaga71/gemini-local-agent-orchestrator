@@ -298,7 +298,9 @@ __pycache__ .private .jobs .claude .codex .ssh .aws`、ファイル `.npmrc .pyp
 `type: "cli"`：`argv`（リスト。先頭がプログラム、64 項目まで。`argv[0]` にプレースホルダは不可）、`cwd`（絶対パス、
 または `{workspace}` を含む。既定は作業フォルダ）、`stdin`（真偽値。`text` を UTF-8 で標準入力へ渡す）、`env`
 （`MCP_*` は不可）。シェルを使わずに起動します。`.bat`/`.cmd` では、置換後の値に `" % ! ^ & | < >` や改行が含まれる
-場合は実行を拒否します。
+場合は実行を拒否します。子プロセス（CLI、および後述の `run-http` の子プロセス）は、サーバーの環境変数から `MCP_*` と
+`API_KEY`・`SECRET`・`TOKEN`・`PASSWORD` を含む名前（大文字小文字は区別しない）を除いたものを継承し、そこに `env` の
+項目を書いたとおりに加えます（秘密らしい名前でも `env` で明示したものは渡します）。
 
 `type: "http"`：`method` は `POST`/`GET`/`PUT`。`url` は `http://127.0.0.1` か `http://localhost` のみ（ホスト・
 ポート部分にプレースホルダは不可。他ホストへのリダイレクトは拒否）。`headers`、`body`（JSON）**または**

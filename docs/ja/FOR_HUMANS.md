@@ -113,7 +113,7 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
 | 「`app.py` に入力チェックを追加するよう Claude に頼んで、diff を見せて」 | `job_submit(mode="edit")`、`job_wait`、`job_get(detail="full")` |
 | 「並行して、リトライ処理の最新のベストプラクティスを GPT に出典付きで調べさせて」 | `job_submit(engine="gpt", mode="research")` |
 | 「さっきのジョブの続きで、テストも追加して」 | `job_submit(continue_from=<job_id>)`（同じセッションを再開） |
-| 「その編集が終わったらテストを実行して」 | `action_run(name="run_tests", after=<job_id>)` |
+| 「その編集が終わったら `app.py` の行数を数えて」 | `action_run(name="count_lines", input_path="app.py", after=<job_id>)` |
 | 「この名前変更は軽いモデル・low effort でいいよ」 | `job_submit(model=..., effort="low")` |
 | 「この大きなリファクタリングには 45 分あげて」 | `job_submit(timeout_min=45)` |
 | 「今何が動いてる？調査ジョブは取り消して」 | `job_list(state="active")`、`job_cancel` |
@@ -137,11 +137,10 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
 `{workspace}`（作業フォルダの絶対パス）。
 
 ```powershell
-# run_tests: 作業フォルダで pytest を実行（入力なし）
-.\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli run_tests `
-  --desc "Run the project's test suite in the workspace" `
-  --cwd '{workspace}' --input none --timeout 900 `
-  -- "C:\path\to\python.exe" -m pytest -q
+# count_lines: 作業フォルダ内のファイルの行数を数える（読み取りのみ。作業フォルダのコードは実行しない）
+.\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli count_lines `
+  --desc "Count the lines of a text file in the workspace" --timeout 60 `
+  -- "C:\path\to\python.exe" -I -c 'import sys, pathlib; print(len(pathlib.Path(sys.argv[1]).read_bytes().splitlines()))' '{input}'
 
 # convert_file: 作業フォルダ内のファイルをローカルツールで変換し、.html を出力
 .\.venv\Scripts\python.exe -X utf8 action_admin.py add-cli convert_file `
@@ -156,7 +155,7 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
   --field prompt='{text}' --field max_items=20 --response file --ext .json
 
 # 試運転・確認・削除
-.\.venv\Scripts\python.exe -X utf8 action_admin.py test run_tests --workspace "C:\workspace"
+.\.venv\Scripts\python.exe -X utf8 action_admin.py test count_lines --input-file "C:\workspace\README.md"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test convert_file --input-file "C:\workspace\README.md"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py test local_api --text "hello"
 .\.venv\Scripts\python.exe -X utf8 action_admin.py list
@@ -168,20 +167,29 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
 `<workspace>\outputs\<action_name>\<job_id><ext>` に保存され、`outputs\` は編集ジョブのスナップショットと diff から
 除外されます。ファイル形式は [actions.example.json](../../actions.example.json)、全フィールドの仕様は
 [ARCHITECTURE.md](ARCHITECTURE.md#6-actionsjson) を参照してください。Gemini に見えるのはアクション名・説明・受け付ける
-入力だけで、コマンドラインは見えません。
+入力だけで、コマンドラインは見えません。アクションは、ファイルを読む・変換するだけのものを推奨します。作業フォルダの
+コードを実行するアクション（テストランナーなど）は、AI が編集できるコードを、あなたの権限でサンドボックスの外で実行
+することになります（[SECURITY.md](SECURITY.md) を参照）。
 
 ## 6. 自動起動とログ
 
 ```powershell
+# Claude Code のみ（既定）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace"
+# 任意：Codex（GPT）も有効にする（ジョブは job_admin.py での承認待ち）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt
+# 任意：Codex のジョブも承認なしで開始する（先に SECURITY.md を読んでください）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninstall
 ```
 
 - `-Install` は、タスクスケジューラにタスク `gemini-local-agent-orchestrator` を登録します。ログオン時（30 秒遅延）に、
-  ログオン中のみ、`-EnableGpt -GptAutoStart` と `-LogFile logs\public-server.log` 付きで起動し、失敗時は最大 3 回まで
-  再起動します。作業フォルダを変更するには `-Install` を再実行します。すぐに開始するには
-  `Start-ScheduledTask -TaskName gemini-local-agent-orchestrator` を実行します。
+  ログオン中のみ、`-LogFile logs\public-server.log` 付きで起動します。`-EnableGpt` / `-GptAutoStart` は、`-Install`
+  に指定した場合だけサーバーに渡されます（`-GptAutoStart` には `-EnableGpt` が必須）。既定では Claude Code のみが
+  有効です。失敗時は最大 3 回まで再起動します。作業フォルダや GPT の指定を変更するには `-Install` を再実行します。
+  すぐに開始するには `Start-ScheduledTask -TaskName gemini-local-agent-orchestrator` を実行します。
 - `-Status` は、タスクの状態、ポート 8766 で待ち受けているプロセス、ログの末尾 20 行を表示します。
 - ログ：`logs\public-server.log`（起動時に 5 MB を超えていれば `.1` へ退避）。記録されるのはメソッド・パス・
   ステータス・固定の理由タグだけで、トークン・クエリ文字列・リクエスト本文は記録されません。リアルタイムで見るには
