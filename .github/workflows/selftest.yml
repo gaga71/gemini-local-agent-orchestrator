@@ -1,0 +1,57 @@
+# Runs the offline self-tests on Windows (most of them need Windows Job Objects / Win32 APIs).
+# They do not start the real Claude Code CLI / Codex CLI / Antigravity CLI and do not touch a real workspace,
+# so no secrets or signed-in CLIs are needed. smoke_test.py is not run: it needs a running server.py.
+name: selftest
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    name: Windows / Python ${{ matrix.python }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-public.txt
+
+      - name: public_selftest.py
+        run: python -X utf8 public_selftest.py
+
+      - name: workspace_selftest.py
+        if: ${{ !cancelled() }}
+        run: python -X utf8 workspace_selftest.py
+
+      - name: jobs_selftest.py
+        if: ${{ !cancelled() }}
+        run: python -X utf8 jobs_selftest.py
+
+      - name: gpt_selftest.py
+        if: ${{ !cancelled() }}
+        run: python -X utf8 gpt_selftest.py
+
+      - name: actions_selftest.py
+        if: ${{ !cancelled() }}
+        run: python -X utf8 actions_selftest.py
