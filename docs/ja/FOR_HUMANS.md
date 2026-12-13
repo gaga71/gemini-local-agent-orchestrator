@@ -16,7 +16,7 @@ Tailscale Funnel  https://<host>.<tailnet>.ts.net
   ▼
 public_server.py  127.0.0.1:8766（OAuth サーバー + MCP エンドポイント /mcp）
   ▼
-ジョブ: Claude Code CLI / Codex CLI / 登録済みアクション  →  作業フォルダ 1 つ（例：C:\workspace）
+ジョブ: Claude Code CLI / Codex CLI / Antigravity CLI / 登録済みアクション  →  作業フォルダ 1 つ（例：C:\workspace）
 ```
 
 セットアップで行うのは 5 つです：Python の仮想環境、Funnel の URL、暗号化された設定（パスワード＋クライアント
@@ -30,6 +30,8 @@ public_server.py  127.0.0.1:8766（OAuth サーバー + MCP エンドポイン�
 - [Tailscale](https://tailscale.com/)（ログイン済み、tailnet で Funnel が許可されていること）
 - Claude Code CLI（インストール済みでログイン済み。一度 `claude` を対話的に起動しておく）
 - 任意：Codex CLI（インストール済みでログイン済み。`engine="gpt"` を使う場合）
+- 任意：Antigravity CLI（インストール済みでログイン済み。`engine="agy"` を使う場合）。ブリッジは `MCP_AGY_PATH`
+  （絶対パス）が設定されていればそれを、無ければ `PATH` 上の `agy` を使います
 - カスタム MCP 連携を追加できる Gemini アカウント
 - 既存の作業フォルダ（例：`C:\workspace`。ローカルドライブ上、ドライブのルート以外、このリポジトリの外）
 
@@ -76,9 +78,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -Work
 
 # 起動：Claude Code CLI + Codex CLI（Codex CLI のジョブはローカルでの承認待ち）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt
+
+# 起動：Claude Code CLI + Antigravity CLI（Antigravity CLI のジョブはローカルでの承認待ち）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableAgy
 ```
 
-`-EnableGpt` を付けた場合、Codex CLI のジョブ（`engine="gpt"`）は最大 30 分間、ローカルでの承認を待ちます。
+`-EnableGpt` と `-EnableAgy` は併用できます。付けた場合、Codex CLI のジョブ（`engine="gpt"`）と Antigravity CLI の
+ジョブ（`engine="agy"`）は最大 30 分間、ローカルでの承認を待ちます。
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 job_admin.py list
@@ -96,6 +102,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -Work
 >
 > ```powershell
 > powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+> ```
+
+#### 任意・非推奨：`-AgyAutoStart`
+
+> [!WARNING]
+> `-AgyAutoStart`（`-EnableAgy` が必須）を付けると、Antigravity CLI のジョブがローカルでの承認**なしで**開始します。
+> このブリッジは Antigravity CLI を作業フォルダ内に閉じ込めておらず、そのサンドボックスが作業フォルダ外の読み取りを
+> 止めるかも確認していません。そのため、トークンを持つ者が、あなたの Windows ユーザーが読める他のファイル（ブリッジ
+> 自身の `.private\` フォルダを含む）を Antigravity CLI に読ませ、レポートで返させることができるようになります。先に
+> [SECURITY.md](SECURITY.md) を読み、そのリスクを受け入れられる場合だけ追加してください。
+>
+> ```powershell
+> powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "C:\workspace" -EnableAgy -AgyAutoStart
 > ```
 
 ### 3.5 Gemini へのカスタム連携の登録
@@ -124,6 +143,7 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
 | 「何も変更せずに、`src/` の設計を Claude にレビューさせて」 | `job_submit(mode="research")` |
 | 「`app.py` に入力チェックを追加するよう Claude に頼んで、diff を見せて」 | `job_submit(mode="edit")`、`job_wait`、`job_get(detail="full")` |
 | 「並行して、リトライ処理の最新のベストプラクティスを GPT に出典付きで調べさせて」 | `job_submit(engine="gpt", mode="research")` |
+| 「`utils.py` の足りない docstring を agy（Antigravity CLI）に書かせて」 | `job_submit(engine="agy", mode="edit")` |
 | 「さっきのジョブの続きで、テストも追加して」 | `job_submit(continue_from=<job_id>)`（同じセッションを再開） |
 | 「その編集が終わったら `app.py` の行数を数えて」 | `action_run(name="count_lines", input_path="app.py", after=<job_id>)` |
 | 「`app.py` の行数をすぐ教えて」 | `action_run(name="count_lines", input_path="app.py", wait_sec=30)` |
@@ -138,7 +158,7 @@ Gemini で **Gemini 4 Neon** を選び、チャットで連携を有効にしま
   （1 回あたり最大 45 秒）。
 - 短い調査ジョブやアクションでは、`job_submit` / `action_run` に **`wait_sec`**（0〜45 秒、既定 0）を付けると、
   同じ呼び出しの中で完了を待って結果まで返します。時間内に終わらなければ `job_id` と状態が返るので、Gemini は
-  `job_wait` で待ち続けます。GPT の承認待ちのジョブや、`continue_from` / `after` で予約されたジョブはすぐに返ります。
+  `job_wait` で待ち続けます。GPT / agy の承認待ちのジョブや、`continue_from` / `after` で予約されたジョブはすぐに返ります。
 - `job_get` は Gemini のコンテキストを節約するため、既定では**要約**を返します。必要なときは「diff 全文を見せて」と
   頼んでください。
 - 編集は作業フォルダへ直接書き込まれ、失敗や取り消しの場合も**元に戻されません**。取り消せるようにしたい場合は、
@@ -219,15 +239,21 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt
 # 任意：Codex CLI のジョブも承認なしで開始する（先に SECURITY.md を読んでください）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableGpt -GptAutoStart
+# 任意：Antigravity CLI（engine="agy"）も有効にする（ジョブは job_admin.py での承認待ち）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableAgy
+# 任意：Antigravity CLI のジョブも承認なしで開始する（先に SECURITY.md を読んでください）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "C:\workspace" -EnableAgy -AgyAutoStart
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninstall
 ```
 
 - `-Install` は、タスクスケジューラにタスク `gemini-local-agent-orchestrator` を登録します。ログオン時（30 秒遅延）に、
-  ログオン中のみ、`-LogFile logs\public-server.log` 付きで起動します。`-EnableGpt` / `-GptAutoStart` は、`-Install`
-  に指定した場合だけサーバーに渡されます（`-GptAutoStart` には `-EnableGpt` が必須）。既定では Claude Code CLI のみ
-  が有効です。失敗時は最大 3 回まで再起動します。作業フォルダや GPT の指定を変更するには `-Install` を再実行します。
+  ログオン中のみ、`-LogFile logs\public-server.log` 付きで起動します。`-EnableGpt` / `-GptAutoStart` /
+  `-EnableAgy` / `-AgyAutoStart` は、`-Install` に指定した場合だけサーバーに渡されます（`-GptAutoStart` には
+  `-EnableGpt`、`-AgyAutoStart` には `-EnableAgy` が必須）。既定では Claude Code CLI のみが有効です。タスクは agy を
+  `MCP_AGY_PATH`（ユーザー環境変数として設定する）または `PATH` 上の `agy` から探します。失敗時は最大 3 回まで再起動
+  します。作業フォルダや GPT / agy の指定を変更するには `-Install` を再実行します。
   すぐに開始するには `Start-ScheduledTask -TaskName gemini-local-agent-orchestrator` を実行します。
 - `-Status` は、タスクの状態、ポート 8766 で待ち受けているプロセス、ログの末尾 20 行を表示します。
 - ログ：`logs\public-server.log`（起動時に 5 MB を超えていれば `.1` へ退避）。記録されるのはメソッド・パス・
@@ -242,8 +268,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninsta
 | `start-public.ps1` で "No saved config" | 先に `setup-public.ps1` を実行してください（3.3）。 |
 | "The saved config could not be decrypted" | DPAPI は Windows ユーザーごとです。セットアップしたのと同じユーザーで実行してください。 |
 | `refusing to start ... MCP_WORKSPACE_ROOT: ...` | フォルダは既存・絶対パス・ローカル・ドライブのルート以外・このリポジトリと重ならないことが必要です。 |
-| `refusing to start: edit jobs cannot be enabled: ... --version failed` | CLI が無いか壊れています。インストールするか、`MCP_CLAUDE_PATH` / `MCP_CODEX_PATH` に `.exe` の絶対パスを設定してください。 |
-| `warning: ... differs from the tested version` | 情報表示のみで、サーバーは動き続けます。CLI のオプションが変わった場合はリポジトリを更新してください。 |
+| `refusing to start: edit jobs cannot be enabled: ... --version failed` | CLI が無いか壊れています。インストールするか、`MCP_CLAUDE_PATH` / `MCP_CODEX_PATH` / `MCP_AGY_PATH` に `.exe` の絶対パスを設定してください。 |
+| `warning: ... differs from the tested version` | 情報表示のみで、サーバーは動き続けます。CLI のオプションが変わった場合はリポジトリを更新してください。Antigravity CLI については、動作確認済みの版がまだ記録されていない（`unverified`）ため、現状では毎回表示されます。 |
 | Gemini で `redirect_uri` 付きのエラー画面が出る | 初回接続では想定どおりです。`setup-public.ps1 -SetRedirect "<uri>"` を実行し、再起動して再接続してください。 |
 | 同意画面で試行回数の上限と表示される | 15 分以内に 5 回パスワードを間違えるとロックされます。時間をおいて再試行してください。 |
 | Gemini から再サインインを求められる | リフレッシュトークンの期限切れ（30 日未使用）、失効、または `refresh-tokens.json` の削除です。一度サインインしてください。 |
@@ -251,11 +277,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Uninsta
 | ジョブが `resume_failed` で `failed` | CLI がセッションを再開できませんでした。`continue_from` なしで投入するか、別エンジンで継続（handoff）してください。 |
 | ジョブが `parent_failed` で `failed` | 予約元のジョブが成功しませんでした。 |
 | ジョブが `gateway_restarted` で `failed` | 実行中にサーバーが停止しました。未完了のジョブは再開されません。 |
-| 編集ジョブが `excluded_paths_modified` で `failed` | ジョブ中に `.git`、`.claude`、`.codex`、`.venv`、`node_modules`、`.env*`、鍵ファイルなどの下で追加・変更・削除がありました（ワーカーか、別のプログラムによるもの）。変更は残っています。`logs\public-server.log` に該当する相対パスが出るので、作業フォルダを信頼する前に確認してください（`git status`、`.git\hooks\` など）。 |
+| 編集ジョブが `excluded_paths_modified` で `failed` | ジョブ中に `.git`、`.claude`、`.codex`、`.gemini`、`.antigravity`、`.venv`、`node_modules`、`.env*`、鍵ファイルなどの下で追加・変更・削除がありました（ワーカーか、別のプログラムによるもの）。変更は残っています。`logs\public-server.log` に該当する相対パスが出るので、作業フォルダを信頼する前に確認してください（`git status`、`.git\hooks\` など）。 |
 | 編集ジョブが `unsafe_work_tree` で `failed` | ジョブ中に作業フォルダにリンクやジャンクションが作られました。指す先を確認し、自分で作ったものでなければ削除してください。 |
 | `action_run` が `allow_leading_dash` に触れた `invalid_input` を返す | `text` が `-` や `/` で始まり、ツールのオプションとして解釈されうる値です。言い換えるか、そのツールで問題ないと確認できた場合だけ `--allow-leading-dash` を付けてアクションを登録し直してください。 |
-| GPT ジョブが `expired` | `-GptAutoStart` が無効で、30 分以内に誰も承認しませんでした。 |
+| GPT / agy ジョブが `expired` | `-GptAutoStart` / `-AgyAutoStart` が無効で、30 分以内に誰も承認しませんでした。 |
 | GPT ジョブが `gpt_usage_limit` で失敗 | ChatGPT プランの使用上限です。時間をおいて再実行してください。 |
+| agy ジョブが `cli_reported_error` / `cli_failed` で失敗 | Antigravity CLI が `SUCCESS` 以外の状態を返したか、0 以外の終了コードで終了しました。`job_get(detail="full")` のレポートにそのエラーが出ます。 |
 | アクションが `input_mismatch` / `action_invalid` で失敗 | `action_admin.py show <name>` と `action_admin.py test <name>` で確認してください。 |
 | 公開 URL が 502 を返す | サーバーが起動していないか、Funnel の転送先ポートが違います（`tailscale funnel status`）。 |
 

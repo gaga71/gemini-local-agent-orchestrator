@@ -40,6 +40,9 @@
 - Codex CLI（GPT）ワーカーを有効にするか（`-EnableGpt`）。有効にする場合、GPT ジョブを承認なしで開始するか
   （`-GptAutoStart`）。トレードオフを一文で説明すること：Codex CLI のサンドボックスは作業フォルダ外のファイルを
   **読み取れる**。
+- Antigravity CLI ワーカーを有効にするか（`-EnableAgy`）。有効にする場合、agy ジョブを承認なしで開始するか
+  （`-AgyAutoStart`）。トレードオフを一文で説明すること：このブリッジは Antigravity CLI を作業フォルダ内に閉じ込めない
+  ため、作業フォルダ外のファイルを**読む可能性がある**。
 
 ## 2. 前提条件の確認
 
@@ -48,13 +51,15 @@ python --version              # 3.11 以上であること
 tailscale status              # この PC がログイン済みで表示されること
 claude --version              # Claude Code CLI がインストール済み
 codex --version               # Codex CLI。GPT を有効にする場合のみ
+agy --version                 # Antigravity CLI。agy を有効にする場合のみ
 Test-Path "<workspace>" -PathType Container
 ```
 
 **成功条件:** Python が 3.11 以上、`tailscale status` にこのマシンが表示される、`claude --version` がバージョンを
 表示する、作業フォルダの確認が `True` を返す。動作確認済みの版と異なるバージョンでも問題ありません（サーバーは警告
 するだけです）。Claude Code CLI や Codex CLI が未ログインなら、ユーザー自身に `claude` / `codex` を一度対話的に起動して
-ログインしてもらってください。
+ログインしてもらってください。agy を有効にする場合は Antigravity CLI についても同様です。`agy` が `PATH` に無ければ、
+実行ファイルの絶対パスを `MCP_AGY_PATH` としてユーザー環境変数に設定するようユーザーに依頼してください。
 
 ## 3. 仮想環境の作成
 
@@ -100,15 +105,16 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-public.ps1 -Base
 
 ## 6. 構成チェックとサーバーの起動
 
-フラグを組み立てます。常に `-WorkspaceRoot "<workspace>"` を付け、ユーザーの選択に応じて `-EnableGpt` や
-`-GptAutoStart` を加えます。
+フラグを組み立てます。常に `-WorkspaceRoot "<workspace>"` を付け、ユーザーの選択に応じて `-EnableGpt` /
+`-GptAutoStart` や `-EnableAgy` / `-AgyAutoStart` を加えます。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "<workspace>" -CheckConfig
 ```
 
-**成功条件:** 出力に `[public] configuration OK` と `edit jobs: ENABLED, DIRECT EDIT` の行がある。
-`warning: ... differs from the tested version` の行は許容されます。
+**成功条件:** 出力に `[public] configuration OK` と `edit jobs: ENABLED, DIRECT EDIT` の行がある（agy を有効に
+した場合は、その行に `Antigravity worker ENABLED` も含まれる）。`warning: ... differs from the tested version` の行は
+許容されます。Antigravity CLI については、動作確認済みの版がまだ記録されていないため、現状では毎回表示されます。
 
 続いて、別の（バックグラウンドの）端末で `-CheckConfig` を外してサーバーを起動し、次で確認します。
 
@@ -145,20 +151,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -Work
 
 ## 8. 任意：ログオン時の自動起動
 
-ユーザーが希望した場合のみ行います。GPT についてはステップ 1 と同じ選択を使います。Codex CLI（GPT）ワーカーを
+ユーザーが希望した場合のみ行います。GPT と agy についてはステップ 1 と同じ選択を使います。Codex CLI（GPT）ワーカーを
 有効にした場合だけ `-EnableGpt` を、さらに自動開始を選んだ場合だけ `-GptAutoStart` を加えます（`-GptAutoStart` には
-`-EnableGpt` が必須）。どちらも付けなければ、タスクは Claude Code CLI のワーカーのみで起動します。
+`-EnableGpt` が必須）。Antigravity CLI ワーカーの `-EnableAgy` / `-AgyAutoStart` も同様です（`-AgyAutoStart` には
+`-EnableAgy` が必須）。どれも付けなければ、タスクは Claude Code CLI のワーカーのみで起動します。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install -WorkspaceRoot "<workspace>"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
 ```
 
-例：`... -Install -WorkspaceRoot "<workspace>" -EnableGpt`（GPT ジョブはローカルでの承認待ち）、または
-`... -Install -WorkspaceRoot "<workspace>" -EnableGpt -GptAutoStart`。
+例：`... -Install -WorkspaceRoot "<workspace>" -EnableGpt`（GPT ジョブはローカルでの承認待ち）、
+`... -Install -WorkspaceRoot "<workspace>" -EnableGpt -GptAutoStart`、または
+`... -Install -WorkspaceRoot "<workspace>" -EnableAgy`（agy ジョブはローカルでの承認待ち）。
 
 **成功条件:** `-Status` でタスク `gemini-local-agent-orchestrator` が `Ready` または `Running` と表示され、
-`arguments` の行に `-EnableGpt` / `-GptAutoStart` がユーザーの選択どおりにだけ含まれている。
+`arguments` の行に `-EnableGpt` / `-GptAutoStart` / `-EnableAgy` / `-AgyAutoStart` がユーザーの選択どおりにだけ
+含まれている。
 
 ## 9. 任意：セルフテスト
 
@@ -179,11 +188,12 @@ Setup result: SUCCESS | PARTIAL | FAILED
 - Python venv:        OK (Python x.y.z)
 - Tailscale Funnel:   OK (https://<host>.<tailnet>.ts.net -> 127.0.0.1:8766)
 - Config (.private):  present (created by the user)
-- CheckConfig:        OK (Claude Code CLI vX, Codex CLI vY or "disabled"; version warnings: none | <list>)
+- CheckConfig:        OK (Claude Code CLI vX, Codex CLI vY or "disabled", Antigravity CLI vZ or "disabled"; version warnings: none | <list>)
 - Server:             running; local 200, public 200
 - Gemini connector:   connected | waiting for user (<which step>)
 - Workspace:          <workspace>
 - GPT worker:         disabled | enabled (approval required) | enabled (auto-start)
+- agy worker:         disabled | enabled (approval required) | enabled (auto-start)
 - Autostart:          installed | not installed
 - Self-tests:         passed | skipped | failed (<names>)
 Next steps for the user: <short list, or "none">

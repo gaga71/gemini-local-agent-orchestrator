@@ -38,6 +38,9 @@ Ask for, or confirm from the user's prompt:
   be on a local drive, not be a drive root, and not overlap this repository.
 - Whether to enable the Codex CLI (GPT) worker (`-EnableGpt`), and if so whether GPT jobs should start without approval
   (`-GptAutoStart`). Explain the trade-off in one sentence: Codex CLI's sandbox can **read** files outside the workspace.
+- Whether to enable the Antigravity CLI worker (`-EnableAgy`), and if so whether agy jobs should start without approval
+  (`-AgyAutoStart`). Explain the trade-off in one sentence: this bridge does not confine Antigravity CLI to the
+  workspace, so it **may read** files outside it.
 
 ## 2. Check prerequisites
 
@@ -46,12 +49,15 @@ python --version              # must be 3.11 or newer
 tailscale status              # must show this PC as logged in
 claude --version              # Claude Code CLI installed
 codex --version               # Codex CLI; only if GPT is enabled
+agy --version                 # Antigravity CLI; only if agy is enabled
 Test-Path "<workspace>" -PathType Container
 ```
 
 **Success:** Python ≥ 3.11, `tailscale status` lists this machine, `claude --version` prints a version, the workspace
 test prints `True`. A version different from the tested one is fine (the server only warns). If Claude Code CLI or
-Codex CLI is not signed in, ask the user to run `claude` / `codex` once interactively and sign in themselves.
+Codex CLI is not signed in, ask the user to run `claude` / `codex` once interactively and sign in themselves; do the
+same for Antigravity CLI if agy is enabled. If `agy` is not on `PATH`, ask the user to set `MCP_AGY_PATH` (the
+absolute path of the executable) as a user environment variable.
 
 ## 3. Create the virtual environment
 
@@ -96,14 +102,16 @@ to tell you either.
 
 ## 6. Validate and start the server
 
-Build the flags: always `-WorkspaceRoot "<workspace>"`; add `-EnableGpt` and/or `-GptAutoStart` as the user chose.
+Build the flags: always `-WorkspaceRoot "<workspace>"`; add `-EnableGpt` / `-GptAutoStart` and `-EnableAgy` /
+`-AgyAutoStart` as the user chose.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-public.ps1 -WorkspaceRoot "<workspace>" -CheckConfig
 ```
 
-**Success:** output contains `[public] configuration OK` and an `edit jobs: ENABLED, DIRECT EDIT` line. A line
-`warning: ... differs from the tested version` is acceptable.
+**Success:** output contains `[public] configuration OK` and an `edit jobs: ENABLED, DIRECT EDIT` line (with agy
+enabled, that line also says `Antigravity worker ENABLED`). A line `warning: ... differs from the tested version` is
+acceptable; for Antigravity CLI it always appears for now, because no tested version is recorded yet.
 
 Then start the server in a separate (background) terminal without `-CheckConfig`, and verify:
 
@@ -140,8 +148,9 @@ job or action in the same call; longer jobs are followed with `job_wait`.
 
 ## 8. Optional: start at logon
 
-Only if the user wants it. Use the same GPT choice as in step 1: add `-EnableGpt` only if the user enabled the Codex
-CLI (GPT) worker, and `-GptAutoStart` only if they also chose auto-start (`-GptAutoStart` requires `-EnableGpt`). Without
+Only if the user wants it. Use the same GPT and agy choices as in step 1: add `-EnableGpt` only if the user enabled the
+Codex CLI (GPT) worker, and `-GptAutoStart` only if they also chose auto-start (`-GptAutoStart` requires `-EnableGpt`);
+likewise `-EnableAgy` / `-AgyAutoStart` for the Antigravity CLI worker (`-AgyAutoStart` requires `-EnableAgy`). Without
 them, the task starts the Claude Code CLI worker only.
 
 ```powershell
@@ -149,11 +158,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Install
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 -Status
 ```
 
-For example `... -Install -WorkspaceRoot "<workspace>" -EnableGpt` (GPT jobs wait for local approval) or
-`... -Install -WorkspaceRoot "<workspace>" -EnableGpt -GptAutoStart`.
+For example `... -Install -WorkspaceRoot "<workspace>" -EnableGpt` (GPT jobs wait for local approval),
+`... -Install -WorkspaceRoot "<workspace>" -EnableGpt -GptAutoStart`, or
+`... -Install -WorkspaceRoot "<workspace>" -EnableAgy` (agy jobs wait for local approval).
 
 **Success:** `-Status` shows the task `gemini-local-agent-orchestrator` as `Ready` or `Running`, and its
-`arguments` line contains `-EnableGpt` / `-GptAutoStart` only as the user chose.
+`arguments` line contains `-EnableGpt` / `-GptAutoStart` / `-EnableAgy` / `-AgyAutoStart` only as the user chose.
 
 ## 9. Optional: self-tests
 
@@ -174,11 +184,12 @@ Setup result: SUCCESS | PARTIAL | FAILED
 - Python venv:        OK (Python x.y.z)
 - Tailscale Funnel:   OK (https://<host>.<tailnet>.ts.net -> 127.0.0.1:8766)
 - Config (.private):  present (created by the user)
-- CheckConfig:        OK (Claude Code CLI vX, Codex CLI vY or "disabled"; version warnings: none | <list>)
+- CheckConfig:        OK (Claude Code CLI vX, Codex CLI vY or "disabled", Antigravity CLI vZ or "disabled"; version warnings: none | <list>)
 - Server:             running; local 200, public 200
 - Gemini connector:   connected | waiting for user (<which step>)
 - Workspace:          <workspace>
 - GPT worker:         disabled | enabled (approval required) | enabled (auto-start)
+- agy worker:         disabled | enabled (approval required) | enabled (auto-start)
 - Autostart:          installed | not installed
 - Self-tests:         passed | skipped | failed (<names>)
 Next steps for the user: <short list, or "none">
