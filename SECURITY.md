@@ -96,9 +96,10 @@ workers are treated the same way: the bridge does not know whether their sandbox
   `roots`) are refused, so a server cannot ask the bridge for model calls, user input or folder lists.
 - **Process control:** every worker and action runs in a Windows Job Object (killed with its children on cancel,
   timeout, output overflow or server exit); the worker executable's hash is re-checked before each launch.
-- **Environment variables:** Claude Code CLI / Codex CLI / Antigravity CLI workers get only a minimal allow-list (system paths, profile
-  folders, the CLIs' config folders, …); `MCP_*` and secret-looking names are never passed. Registered actions
-  (including the `run-http` / `run-mcp` helpers and MCP servers) inherit your user environment **except** `MCP_*` and secret-looking names (any name containing `API_KEY`,
+- **Environment variables:** Claude Code CLI / Codex CLI / Antigravity CLI workers get only a minimal allow-list
+  (system paths, profile folders, the CLIs' config folders, …); `MCP_*` and secret-looking names are never passed.
+  Registered actions (including the `run-http` / `run-mcp` helpers and MCP servers) inherit your user environment
+  **except** `MCP_*` and secret-looking names (any name containing `API_KEY`,
   `SECRET`, `TOKEN`, `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `AUTH`, e.g. `*_API_KEY` / `*_TOKEN` /
   `GOOGLE_APPLICATION_CREDENTIALS`, plus names that are `PAT` or end with `_PAT` such as `GITHUB_PAT`; case-insensitive;
   `PATH` / `PATHEXT` are kept);
@@ -106,9 +107,9 @@ workers are treated the same way: the bridge does not know whether their sandbox
   written.
 - **Post-run checks:** an edit job fails if its snapshot was modified, unexpected files appeared in its own job
   folder under `.jobs\`, anything under the excluded names (`.git`, `.claude`, `.codex`, `.gemini`, `.antigravity`,
-  `.venv`, `venv`, `node_modules`, `.env*`, key files, …) was added, changed or deleted (`excluded_paths_modified` — compared by name,
-  size and modification time; contents are never read and `job_get` shows only the code), or a link / junction
-  appeared in the workspace that was not there before the run (`unsafe_work_tree`). A diff against the pre-run
+  `.venv`, `venv`, `node_modules`, `.env*`, key files, …) was added, changed or deleted (`excluded_paths_modified` —
+  compared by name, size and modification time; contents are never read and `job_get` shows only the code), or a link /
+  junction appeared in the workspace that was not there before the run (`unsafe_work_tree`). A diff against the pre-run
   snapshot is always produced for edits. These checks look only at the workspace and the job folder — see section 5.
 
 ## 5. Honest limits
